@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ["GOOGLE_SHEET_URL"] = ""
 
-import correl  # noqa: E402
+from aarambh.jobs import AnalysisJob, JobRegistry
 
 SHEET = "https://docs.google.com/spreadsheets/d/test-sheet/edit"
 # The harness reads a single-choice segmented control as a list of characters.
@@ -27,7 +27,7 @@ ButtonGroup.indices = property(
     lambda self: [self.options.index(self.format_func(v))
                   for v in ([self.value] if isinstance(self.value, str) else self.value)]
 )
-ENGINE_RUN = "Fair Value Breadth Engine"
+ENGINE_RUN = "FAIR VALUE ANALYSIS"
 
 
 def _sheet() -> pd.DataFrame:
@@ -86,69 +86,101 @@ def app(monkeypatch, capsys):
             box = next(s for s in self.at.selectbox if label in s.label)
             return self.runs(lambda: box.select(value).run())
 
-        def labels(self):
-            return [b.label for b in self.at.button]
+        def page(self) -> str:
+            return "\n".join(m.value for m in self.at.markdown)
 
     return App()
 
 
 def test_one_run_per_configuration(app):
-    assert app.click("Run Analysis") == 1
+    assert app.click("Run analysis") == 1
     period = app.at.main.get("button_group")[0]
-    assert app.runs(lambda: period.set_value(["6M"]).run()) == 0, "changing the period must not refit"
-    assert app.select("Benchmark", "None") == 0, "a staged change must wait for Apply"
-    assert app.click("Apply") == 1
+    assert app.runs(lambda: period.set_value(["1Y"]).run()) == 0, "changing the period must not refit"
+    assert app.select("Benchmark", "None") == 0, "a staged change must wait for Run"
+    assert app.click("Run →") == 1
     assert app.select("Benchmark", "NIFTY") == 0
-    assert app.click("Apply") == 0, "going back to an earlier configuration reuses its result"
+    assert app.click("Run →") == 0, "going back to an earlier configuration reuses its result"
 
 
 def test_refresh_reuses_the_result(app):
-    app.click("Run Analysis")
+    app.click("Run analysis")
     assert app.open() == 0
-    assert app.click("Run Analysis") == 0, "a new session must reuse the finished analysis"
+    assert app.click("Run analysis") == 0, "a new session must reuse the finished analysis"
 
 
-def test_reset_fetches_fresh_data(app):
-    app.click("Run Analysis")
-    app.click("Reset")
-    app.click("Run Analysis")
+def test_refresh_data_fetches_and_start_over_clears(app):
+    app.click("Run analysis")
+    assert app.click("Refresh data") == 0, "an unchanged sheet reuses its result"
     assert len(app.fetches) == 2
+    assert app.click("Start over") == 0 and "Run analysis" in app.page(), "back to the opening page"
+    assert app.click("Run analysis") == 0
 
 
-def test_target_change_waits_for_apply(app):
-    app.click("Run Analysis")
+def test_target_change_waits_for_run(app):
+    app.click("Run analysis")
     assert app.select("Target", "AD_RATIO") == 0
-    assert app.click("Apply") == 1
+    assert app.click("Run →") == 1
 
 
 def test_circular_predictor_blocks_the_run(app):
-    app.click("Run Analysis")
+    app.click("Run analysis")
     features = app.at.multiselect[0]
     assert app.runs(lambda: features.set_value(["IN10Y", "NIFTY50_EY"]).run()) == 0
-    assert app.click("Apply") == 0
-    assert any("NIFTY50_EY" in e.value for e in app.at.error)
+    assert app.click("Run →") == 0
+    assert "NIFTY50_EY" in app.page() and "cannot be analysed" in app.page()
 
 
 def test_header_states_the_numbers_and_the_evidence(app):
     """The first thing on screen must be the reading, its inputs, and how far to trust it."""
-    app.click("Run Analysis")
-    header = next(m.value for m in app.at.markdown if 'class="hero"' in m.value)
-    last = _sheet()["NIFTY50_PE"].iloc[-1]
-    assert f"{last:,.2f}" in header
-    assert "Fair value" in header and "Conviction" in header and "Track record" in header
+    app.click("Run analysis")
+    page, last = app.page(), _sheet()["NIFTY50_PE"].iloc[-1]
+    assert f"{last:,.2f}" in page and "its predictors imply" in page and "hero-card" in page
+    for reading in ("Gap", "Lookbacks", "Conviction", "Direction", "Model agreement"):
+        assert reading in page
+    assert "Record" in page and "gauge of valuation" in page
 
 
 def test_works_without_dates_or_benchmark(app):
-    app.click("Run Analysis")
+    app.click("Run analysis")
     app.select("Date", "None")
     app.select("Benchmark", "None")
-    assert app.click("Apply") == 1
-    assert any("No benchmark" in w.value for w in app.at.warning)
+    assert app.click("Run →") == 1
+    assert "No benchmark" in app.page() and "UNDATED" in app.page()
+
+
+def test_failed_refresh_keeps_the_last_good_data(app, monkeypatch):
+    app.click("Run analysis")
+
+    def down(*_args, **_kwargs):
+        raise OSError("sheet <b>offline</b>")
+
+    monkeypatch.setattr(pd, "read_csv", down)
+    assert app.click("Refresh data") == 0
+    assert "Refresh failed" in app.page() and "hero-card" in app.page() and "<b>offline" not in app.page()
+
+
+def test_failed_first_fetch_is_explained_and_not_cached(app, monkeypatch):
+    working = pd.read_csv
+
+    def down(*_args, **_kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(pd, "read_csv", down)
+    assert app.click("Run analysis") == 0
+    assert "could not be read" in app.page()
+    monkeypatch.setattr(pd, "read_csv", working)
+    assert app.click("Run analysis") == 1, "the failure must not be remembered"
+
+
+def test_the_configured_link_is_never_shown(app):
+    assert SHEET not in app.page() and not app.at.text_input
+    app.click("Run analysis")
+    assert SHEET not in app.page()
 
 
 class TestJobRegistry:
     def test_concurrent_requests_share_one_run(self):
-        registry, gate, calls = correl.JobRegistry(), threading.Event(), []
+        registry, gate, calls = JobRegistry(), threading.Event(), []
 
         def run(report):
             calls.append(1)
@@ -163,7 +195,7 @@ class TestJobRegistry:
         assert first.future.result(5) == "done" and calls == [1]
 
     def test_progress_is_monotonic(self):
-        job = correl.AnalysisJob()
+        job = AnalysisJob()
         for fraction in (0.4, 0.2, 1.7):
             job.report(fraction, "")
         assert job.progress[0] == 1.0
@@ -171,7 +203,7 @@ class TestJobRegistry:
         assert job.progress[0] == 1.0
 
     def test_failure_is_retried_and_cache_is_bounded(self):
-        registry = correl.JobRegistry(max_jobs=2)
+        registry = JobRegistry(max_jobs=2)
 
         def boom(_report):
             raise ValueError("bad")

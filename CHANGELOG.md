@@ -13,6 +13,39 @@ _Nothing yet._
 
 ---
 
+## [4.0.0] - 2026-12-24 — The Family Interface
+
+Aarambh now uses the same interface as Nishkarsh, Vyapti and the rest of the Pragyam family,
+built from the family's own files rather than imitated. Calculations are unchanged: every
+daily value, signal and record figure is identical to 3.6.0 on the source sheet.
+
+### Changed
+
+- **The shell is the family's:** control rail, page navigation, ticker tape, command bar,
+  notice rail, progress card, Paper and Slate, and the opening page. Paper is the default.
+- **Six pages** replace four tabs: Fair Value, Record, Lookbacks and Model; Data and Method.
+- **Green is cheap and red is expensive**, as in Vyapti, replacing blue and red.
+- Charts open on six months, and the window is chosen on the chart panel.
+- **Run →** replaces Apply, **Refresh data** and **Start over** replace Reset.
+- The data-age warning appears after 4 days.
+- `correl.py` holds only the shell. The engine is in `aarambh/`, the interface in `ui/`.
+- Streamlit 1.40.0 → 1.52.2 and Plotly 5.24.1 → 7.1.0, the family's versions. The numeric
+  packages are unchanged.
+
+### Added
+
+- Method page, generated from the engine's constants; window statistics; the reading in words,
+  with what would change the signal; the family's terminal log.
+- Code updated under a running server now loads whole on the next rerun.
+- `tests/test_ui.py`, and tests for failed fetches and for the sheet link staying hidden.
+
+### Fixed
+
+- A failed sheet download was remembered for an hour. Failures are no longer cached, and a
+  failed refresh keeps the last good data on screen.
+
+---
+
 ## [3.6.0] - 2026-12-24 — Screens Redesigned
 
 What is shown, in what order and in what words. Calculations are unchanged.

@@ -1,14 +1,27 @@
-# AARAMBH (आरंभ) v3.6.0 — Fair Value Breadth
+<div align="center">
 
-**A @thebullishvalue Product**
+# AARAMBH
 
-Aarambh asks one question: **is the market's valuation out of line with what its drivers imply?** It estimates a fair value for the NIFTY 50 PE from yields, market breadth and related ratios, measures how unusual the gap is across five lookbacks, and shows what the index did after similar readings.
+**आरंभ** · *beginning*
+
+Fair Value · Gap · Conviction · Track Record
+
+[![Version](https://img.shields.io/badge/version-4.0.0-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
+
+</div>
+
+> One model says what the NIFTY 50 PE should be, five lookbacks say how unusual the gap is, and the
+> index's own history says whether that has ever mattered.
+
+## Overview
+
+Aarambh asks whether the market's valuation is out of line with what its drivers imply, and answers three questions, in this order:
+
+1. **Where should the ratio be?** A fair value estimated from yields, market breadth and related ratios on the same day.
+2. **How unusual is the gap?** Today's gap against its own recent past, over five lookbacks.
+3. **What has that been worth?** What the index did after every past signal, against any other session and against chance.
 
 It is a gauge of relative cheapness. It is **not a proven trading signal**: see [What the evidence says](#what-the-evidence-says) before acting on a BUY or SELL.
-
-Its companion **Arthagati** covers how the market *feels*; Aarambh covers how the market is *valued*.
-
----
 
 ## What the evidence says
 
@@ -25,7 +38,7 @@ Measured on the source sheet, 5,073 trading days from 8 Jun 2006 to 24 Dec 2026,
 
 **1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four sub-periods tested, but no sub-period is significant alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
 
-**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.38%. The difference from the full model is +0.02 points (p = 0.97). The app shows this *simple rule* beside the model, under Track record, so the comparison stays visible.
+**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.38%. The difference from the full model is +0.02 points (p = 0.97). The app shows this *simple rule* beside the model, on the Record page, so the comparison stays visible.
 
 **3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.3).
 
@@ -33,9 +46,64 @@ Measured on the source sheet, 5,073 trading days from 8 Jun 2006 to 24 Dec 2026,
 
 Thresholds, lookbacks and predictors were chosen with this history in view, so even these figures lean optimistic. Tuning settings to improve the table would make it worse, not better.
 
----
+## What It Does
 
-## How it works
+**Pages.** Each follows the house reading order: TRUST → ANCHOR → STATE → DETAIL → EVENTS.
+
+| Group | Page | Contents |
+|---|---|---|
+| Engine | **Fair Value** (leads) | The Read (signal, record, five evidence rows) · Fair Value & The Gap (actual against fair value, the gap, conviction) · Window Statistics · The Reading · Signal Log |
+| Engine | Record | Signal Record cards · Signals Against Chance · By Horizon · Signal Episodes |
+| Engine | Lookbacks | Lookback Agreement · weekly heatmap · Lookback Readings |
+| Engine | Model | Model Quality · What Drives Fair Value · Gap Behaviour · Gap Projection |
+| System | Data | Coverage · Daily Fair Value with CSV export |
+| System | Method | Data · Fair Value · The Signal · The Record — rendered from the engine's own constants |
+
+Every page opens on the same shell: a ticker tape from the sheet, a command bar with the signal, fair value, conviction, record and as-of date, and a notice rail for caveats. Green is cheap, the BUY side; red is expensive, the SELL side. In Signals Against Chance, a dot inside its grey bar is not evidence.
+
+## Quick Start
+
+```bash
+pip install -r requirements.txt
+export GOOGLE_SHEET_URL="https://docs.google.com/spreadsheets/d/<id>/edit"   # optional
+streamlit run correl.py
+```
+
+The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secrets) as `GOOGLE_SHEET_URL = "..."`, which takes priority; the app never displays it. You can also paste a link or upload a file in the rail. The sheet must be viewable by anyone with the link. Python 3.10+.
+
+- **Run analysis** loads the data and starts one run, about 30 to 60 seconds on the source sheet. It continues in the background if you click something or refresh, and finished results are shared between sessions until the server restarts.
+- **Changing the target, benchmark, date column or predictors does nothing until you press Run →.**
+- **Refresh data** fetches the sheet again and re-runs only if it changed. If the fetch fails, the last good data stays on screen.
+- **Start over** clears the session.
+- A predictor that restates the target (correlation of 0.95 or more with it or its reciprocal, such as an earnings yield against a PE) **stops the analysis**.
+
+### Data
+
+Any table with numeric columns works. The default layout:
+
+| Column | Role |
+|---|---|
+| `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept. |
+| `NIFTY50_PE` | Target |
+| `NIFTY` | Benchmark, for measuring returns |
+| `AD_RATIO`, `REL_AD_RATIO`, `REL_BREADTH`, `COUNT` | Predictors: market breadth |
+| `IN02Y`, `IN10Y`, `IN30Y`, `INIRYY`, `REPO` | Predictors: Indian rates and inflation |
+| `US02Y`, `US10Y`, `US30Y` | Predictors: US rates |
+| `NIFTY50_DY`, `NIFTY50_PB` | Predictors: valuation ratios |
+
+Without a benchmark, the record falls back to changes in the target, and the app warns that these are not returns.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+pytest -q
+```
+
+`test_core.py` covers the maths, including that new data never changes past signals; `test_app.py` drives the app and counts engine runs; `test_ui.py` renders every page in every state. Use the pinned versions: the interface styles Streamlit's own markup, and statsmodels 0.14.4 does not import with recent SciPy releases.
+
+## How It Works
 
 ```
 Sheet / CSV / Excel
@@ -85,69 +153,21 @@ Signals come in runs lasting weeks, so 795 BUY days are only about 30 separate e
 
 On 31 March 2021 NSE moved the index PE to consolidated earnings, and PE fell from 40.43 to 33.20 on a day the index fell 1%. Unadjusted, this gave weeks of false BUY signals. When a price-linked target moves over 10% more than the benchmark in a day, earlier values are rescaled, as for a stock split, and the app says so. The `Actual` column therefore shows rescaled values before that date.
 
----
+## Project Structure
 
-## Reading the screen
-
-The top of the page always shows the signal, actual and fair value, the gap, where conviction sits on its scale, and whether past signals have been reliable. Below it:
-
-| Tab | Question it answers |
-|---|---|
-| **Valuation** | How did we get here? Actual and fair value, the gap, how unusual each lookback finds it, and conviction, on one time axis |
-| **Track record** | Should I believe it? Each signal's advantage against the range luck alone would produce, and every past episode |
-| **Model** | What drives fair value, how good the model is, and how the gap behaves |
-| **Data** | Daily figures, with a CSV of every computed column |
-
-Blue always means cheap and red always means expensive. Model statistics are never coloured good or bad. Corrections made to the data are listed under *Data notes*.
-
-In the Track record chart, the grey bar is the advantage that placebos exceed less than 0.05/6 of the time, in either direction. A dot inside it is not evidence.
-
----
-
-## Running it
-
-```bash
-pip install -r requirements.txt
-export GOOGLE_SHEET_URL="https://docs.google.com/spreadsheets/d/<id>/edit"   # optional
-streamlit run correl.py
+```
+correl.py           shell: rail, run, tape, command bar, notice rail, navigation, footer
+config.py           product identity, chart windows, readable names, the tape
+logger_config.py    the family console (shared byte for byte with every member)
+aarambh/            the engine, no UI: engine (model, signals, statistics), data (sheet loading,
+                    cleaning, definition changes), analysis (one run as the pages read it),
+                    jobs (one shared background run per configuration)
+ui/                 the family's UI layer (theme.css, theme.py, components.py, format.py),
+                    verdict.py (the Read card's content), charts.py, tabs/ (one per page)
+tests/              86 offline tests
 ```
 
-The app opens at `http://localhost:8501`. The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secrets) as `GOOGLE_SHEET_URL = "..."`, which takes priority. You can also type a link or upload a file on the start screen. The sheet must be viewable by anyone with the link.
-
-- **Run Analysis** loads the data and starts one run. A full run on the source sheet takes about 30 to 60 seconds.
-- The run continues in the background if you click something or refresh. Pressing Run Analysis again picks it up where it is. Finished results are shared between sessions until the server restarts.
-- **Changing the target, date, benchmark or predictors** in the sidebar **does nothing until you press Apply.**
-- **Reset and reload data** unloads the data and fetches a fresh copy of the sheet next time.
-- A predictor that restates the target (correlation of 0.95 or more with it or its reciprocal, such as an earnings yield against a PE) **stops the analysis**.
-
-### Data
-
-Any table with numeric columns works. The default layout:
-
-| Column | Role |
-|---|---|
-| `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept. |
-| `NIFTY50_PE` | Target |
-| `NIFTY` | Benchmark, for measuring returns |
-| `AD_RATIO`, `REL_AD_RATIO`, `REL_BREADTH`, `COUNT` | Predictors: market breadth |
-| `IN02Y`, `IN10Y`, `IN30Y`, `INIRYY`, `REPO` | Predictors: Indian rates and inflation |
-| `US02Y`, `US10Y`, `US30Y` | Predictors: US rates |
-| `NIFTY50_DY`, `NIFTY50_PB` | Predictors: valuation ratios |
-
-Without a benchmark, the track record falls back to changes in the target, and the app warns that these are not returns.
-
-### Tests
-
-```bash
-pip install pytest
-pytest tests/ -q
-```
-
-`tests/test_core.py` covers the maths, including that new data never changes past signals and that the significance test is right about 95% of the time on noise. `tests/test_app.py` drives the app and counts engine runs. Use the pinned versions: statsmodels 0.14.4 does not import with recent SciPy releases.
-
----
-
-## Known limits
+## Known Limits
 
 - **No demonstrated edge**, and no advantage over a one-line rule. If Aarambh is to be more than a gauge, this is what has to change, and it needs testing on data not used to design it.
 - **One market, one history.** About 30 independent BUY episodes in 20 years can only reveal a large effect.
@@ -156,31 +176,37 @@ pytest tests/ -q
 - **Definition breaks need a benchmark.** Without one selected, the 2021 PE change is not corrected.
 - **Results are held in memory**, so a server restart recomputes them.
 
----
+Every release is in the [Changelog](CHANGELOG.md).
 
-## Version history
+## The Pragyam Family
 
-| Version | Date | Changes |
-|---|---|---|
-| **v3.6.0** | **2026-12-24** | Screens redesigned around three questions: where are we, how did we get here, should you believe it |
-| v3.5.0 | 2026-12-24 | Second audit: one analysis run per configuration, look-ahead removed, results reproducible, calibrated significance tests, earlier claims about the BUY edge withdrawn |
-| v3.4.0 | 2026-12-24 | Signals scored against index returns; benchmark selector; startup crash fixed |
-| v3.3.0 | 2026-12-24 | Z-score calibration, unit-gain smoothing, ADF/KPSS/Hurst restored, first tests |
-| v1.0.0 | — | Initial release: in-sample regression, fixed z-scores |
-| v2.0.0 | — | Walk-forward regression, OU estimation, Kalman conviction, model disagreement, Hurst validation |
-| v2.2.0 | — | Vectorized walk-forward engine, sklearn LinearRegression swap |
-| v3.0.0 | — | ADAM Refactor: Conformal inference, Drift-Diffusion Model, decoupled OU |
-| v3.1.0 | — | Initial ADAM Critical Fixes: Look-ahead avoidance, Bai-Perron break implementation |
-| v3.2.0 | — | Initial ADAM Phase I: True Conformal quantiles, DDM variance capped, Bai-Perron binding |
-| **v3.2.1** | **2026-04-01** | **ADAM Phase II + Phase III Production Release**: Dynamic Inverse-MAE weighting, double-bounding excision, temporal mapping fixes, Hurst safeguards, UI/UX reorganization (4-tab layout, Primary Signal above tabs, Swing-style timeframe buttons), visualization standards, code quality improvements |
-| **v3.2.2** | **2026-04-05** | **Production Patch**: Devcontainer configuration corrected (entry point fixed to `correl.py`), logging standardized to use dynamic `VERSION` constant, production deployment hardening |
-| **v3.2.3** | **2026-04-06** | **Production Cleanup**: Dead code removal (3 functions, 1 import, dead branches), security hardening (secrets file removed), code quality fixes (trailing commas, misleading comments, unused variables), comprehensive refactoring for production deployment readiness |
+Twelve Streamlit applications built on one design system and one set of components, so a
+panel, a table, a chart or a number reads the same in each.
 
-Details are in `CHANGELOG.md`.
+| Product | What it is |
+|---|---|
+| [**Tattva**](https://github.com/thebullishvalue/Tattva) | Cross-asset fair value, with a call only where its own record supports one |
+| [**Nishkarsh**](https://github.com/thebullishvalue/Nishkarsh) | Nifty 50 inference: a top-down forecast and bottom-up breadth, read as one |
+| [**Arthagati**](https://github.com/thebullishvalue/Arthagati) | Valuation-anchored market sentiment, tested on data it never saw |
+| [**Vyapti**](https://github.com/thebullishvalue/Vyapti) | Market breadth: where participation stands, which way it moves, and what that has meant |
+| **Aarambh** · *this repository* | Fair value for the NIFTY 50 PE, how unusual the gap is, and what that has been worth |
+| [**Pragyam**](https://github.com/thebullishvalue/Pragyam) | Portfolio curation that spreads risk rather than predicting returns |
+| [**Sanket**](https://github.com/thebullishvalue/Sanket) | A momentum book to run, and two tested signals to read |
+| [**Vaaydo**](https://github.com/thebullishvalue/Vaaydo) | An F&O trade screener on option positioning, with futures tickets |
+| [**Anumaan**](https://github.com/thebullishvalue/Indicator) | A chart terminal: calibrated risk, stops and exposure, audited on the chart it is on |
+| [**Nivesa**](https://github.com/thebullishvalue/Nivesa) | A bond portfolio ledger: cost, yield, duration and cashflows across accounts |
+| [**Samhita**](https://github.com/thebullishvalue/Samhita) | A portfolio tracker: live prices, performance and risk against the benchmark |
+| [**Swing**](https://github.com/thebullishvalue/Swing) | A portfolio tracker for the swing book, on the same engine as Samhita |
 
 ## License
 
-Proprietary — @thebullishvalue. All rights reserved. See `LICENSE.md`.
+Proprietary. © 2026 @thebullishvalue. All rights reserved. See [LICENSE](LICENSE.md).
+
+## Disclaimer
+
+Aarambh is a research and decision-support tool, not investment advice. Nothing it shows is
+a recommendation to buy or sell any security, and past or measured results do not guarantee
+future ones. Every decision made with it is your own.
 
 ## References
 
@@ -188,3 +214,7 @@ Proprietary — @thebullishvalue. All rights reserved. See `LICENSE.md`.
 - Holm, S. (1979). "A Simple Sequentially Rejective Multiple Test Procedure". *Scandinavian Journal of Statistics*.
 - Peng, C.-K. et al. (1994). "Mosaic organization of DNA nucleotides". *Physical Review E*.
 - Welch, I. & Goyal, A. (2008). "A Comprehensive Look at the Empirical Performance of Equity Premium Prediction". *Review of Financial Studies*.
+
+---
+
+<div align="center"><sub>© 2026 @thebullishvalue · Part of the Pragyam product family</sub></div>

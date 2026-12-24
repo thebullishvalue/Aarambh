@@ -1,0 +1,211 @@
+"""From a sheet and a configuration to everything the pages show: no UI.
+
+``prepare`` checks and cleans the inputs, ``run_engine`` is the slow part (it runs in a
+background job), and ``build_analysis`` turns its result into one ``Analysis``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from .data import clean_data, parse_dates, splice_definition_breaks
+from .engine import (
+    CONVICTION_WEAK,
+    FORWARD_HORIZONS,
+    LOOKBACK_WINDOWS,
+    MIN_DATA_POINTS,
+    PERFORMANCE_BURN_IN,
+    Z_THRESHOLD,
+    FairValueEngine,
+    classify_conviction,
+    find_circular_predictors,
+    signal_episodes,
+)
+
+#: Adjusted p-value below which a record counts as evidence, and the fewest episodes worth judging.
+SIGNIFICANCE = 0.05
+MIN_EPISODES = 3
+#: The horizon the headline record is stated on.
+HEADLINE_HORIZON = FORWARD_HORIZONS[-1]
+
+
+class InputError(ValueError):
+    """The chosen inputs cannot carry an analysis. The message is written for the reader."""
+
+
+@dataclass(frozen=True)
+class Config:
+    """What the engine is asked to do. ``None`` means the sheet has no such column."""
+
+    target: str
+    date: str | None
+    benchmark: str | None
+    features: tuple[str, ...]
+
+
+@dataclass
+class Prepared:
+    """Clean, aligned engine inputs."""
+
+    config: Config
+    dates: pd.Series                      # timestamps, or row numbers when the sheet has no dates
+    X: np.ndarray
+    y: np.ndarray
+    benchmark: np.ndarray | None
+    breaks: list[int]
+    duplicates: list[str]                 # date labels that repeat an earlier row
+    duplicate_rows: int
+
+
+@dataclass
+class Analysis:
+    """One finished run, as the pages read it."""
+
+    config: Config
+    ts: pd.DataFrame                      # one row per session, indexed by date (or row number)
+    signal: dict
+    performance: dict
+    stats: dict
+    impacts: dict
+    projection: pd.DataFrame              # expected gap ahead, with its 95% band
+    prepared: Prepared
+    episodes: list[dict] = field(default_factory=list)
+
+    @property
+    def dated(self) -> bool:
+        return isinstance(self.ts.index, pd.DatetimeIndex)
+
+    @property
+    def asof(self):
+        return self.ts.index[-1]
+
+    @property
+    def on_returns(self) -> bool:
+        """Whether the record is scored on benchmark returns rather than moves in the target."""
+        return self.performance[FORWARD_HORIZONS[0]]["basis"] == "benchmark return"
+
+    @property
+    def outcome_column(self) -> str:
+        return f"{'FwdRet_' if self.on_returns else 'FwdChg_'}{HEADLINE_HORIZON}"
+
+
+def prepare(df: pd.DataFrame, config: Config) -> Prepared:
+    """Clean the chosen columns, or raise ``InputError`` saying what to change."""
+    features = list(config.features)
+    if not features:
+        raise InputError("No predictor is selected. Fair value needs at least one.")
+
+    data = clean_data(df, config.target, features + ([config.benchmark] if config.benchmark else []), config.date)
+    if len(data) < MIN_DATA_POINTS:
+        raise InputError(f"Only {len(data)} usable rows were found, and the walk-forward model needs at least "
+                         f"{MIN_DATA_POINTS}.")
+
+    circular = find_circular_predictors(data, config.target, features)
+    if circular:
+        listed = ", ".join(f"{name} (|r| = {corr:.3f})" for name, corr in circular)
+        raise InputError(f"{listed} restates the target rather than explaining it. Fair value would equal the "
+                         f"target by construction, and the gap would be rounding error.")
+
+    labels: list[str] = []
+    rows = 0
+    if config.date:
+        dates = parse_dates(df[config.date])
+        repeated = dates.notna() & dates.duplicated(keep="first")
+        rows = int(repeated.sum())
+        labels = df.loc[repeated, config.date].astype(str).unique().tolist()
+
+    benchmark = data[config.benchmark].to_numpy(dtype=float) if config.benchmark else None
+    y, breaks = splice_definition_breaks(data[config.target].to_numpy(dtype=float), benchmark)
+    return Prepared(
+        config=config,
+        dates=pd.to_datetime(data[config.date]) if config.date else pd.Series(np.arange(len(data))),
+        X=data[features].to_numpy(dtype=float), y=y, benchmark=benchmark,
+        breaks=breaks, duplicates=labels, duplicate_rows=rows,
+    )
+
+
+def run_engine(prepared: Prepared, report: Callable[[float, str], None] | None = None) -> FairValueEngine:
+    return FairValueEngine().fit(prepared.X, prepared.y, feature_names=list(prepared.config.features),
+                                 progress_callback=report, benchmark=prepared.benchmark)
+
+
+def build_analysis(prepared: Prepared, engine: FairValueEngine) -> Analysis:
+    ts = engine.ts_data.copy()
+    ts.index = pd.DatetimeIndex(prepared.dates) if prepared.config.date else pd.RangeIndex(len(ts))
+    ts["Signal"] = [classify_conviction(s)[0] for s in ts["ConvictionBounded"]]
+
+    steps = len(engine.ou_projection)
+    ahead = (pd.bdate_range(start=ts.index[-1], periods=steps + 1)[1:] if prepared.config.date
+             else pd.RangeIndex(len(ts), len(ts) + steps))
+    projection = pd.DataFrame({"Gap": engine.ou_projection, "Upper": engine.ou_projection_upper,
+                               "Lower": engine.ou_projection_lower}, index=ahead)
+
+    return Analysis(
+        config=prepared.config, ts=ts, signal=engine.get_current_signal(),
+        performance=engine.get_signal_performance(), stats=engine.get_model_stats(),
+        impacts=dict(engine.latest_feature_impacts), projection=projection, prepared=prepared,
+        episodes=[e for e in signal_episodes(ts["ConvictionBounded"].to_numpy()) if e["start"] >= PERFORMANCE_BURN_IN],
+    )
+
+
+# ── Reading the record ───────────────────────────────────────────────────────
+
+def judge(row: dict) -> str:
+    """What one signal's record at one horizon amounts to, once all six tests are allowed for."""
+    if row["episodes"] < MIN_EPISODES:
+        return "TOO FEW"
+    if row["p_adjusted"] >= SIGNIFICANCE:
+        return "UNPROVEN"
+    return "RELIABLE" if row["excess"] > 0 else "CONTRARY"
+
+
+def reliable_signals(performance: dict) -> list[tuple[str, int]]:
+    """``(side, horizon)`` for every signal whose record holds up."""
+    return [(side, h) for h in FORWARD_HORIZONS for side in ("buy", "sell")
+            if judge(performance[h][side]) == "RELIABLE"]
+
+
+def side_verdict(performance: dict, side: str) -> tuple[str, int]:
+    """The strongest thing the record supports saying about one side, and the horizon it holds at."""
+    verdicts = {h: judge(performance[h][side]) for h in reversed(FORWARD_HORIZONS)}
+    for wanted in ("RELIABLE", "CONTRARY", "UNPROVEN"):
+        for h, verdict in verdicts.items():
+            if verdict == wanted:
+                return verdict, h
+    return "TOO FEW", HEADLINE_HORIZON
+
+
+def lookbacks(ts: pd.DataFrame) -> list[int]:
+    """The lookbacks this history is long enough to have."""
+    return [lb for lb in LOOKBACK_WINDOWS if f"Z_{lb}" in ts.columns]
+
+
+def lookback_state(z: float) -> str:
+    """One lookback's reading of the gap."""
+    if not np.isfinite(z):
+        return "NOT FORMED"
+    return "CHEAP" if z <= -Z_THRESHOLD else "EXPENSIVE" if z > Z_THRESHOLD else "NORMAL"
+
+
+def lookback_table(a: Analysis) -> pd.DataFrame:
+    """Every lookback's latest reading, and how much of its history it has spent in each state."""
+    rows = []
+    for lb in lookbacks(a.ts):
+        z = a.ts[f"Z_{lb}"]
+        seen = z.dropna()
+        rows.append({
+            "Lookback": f"{lb} sessions", "State": lookback_state(z.iloc[-1]), "Z": z.iloc[-1],
+            "Z_Week_Ago": z.iloc[-6] if len(z) > 5 else np.nan,
+            "Cheap_%": float((seen <= -Z_THRESHOLD).mean() * 100) if len(seen) else np.nan,
+            "Expensive_%": float((seen > Z_THRESHOLD).mean() * 100) if len(seen) else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def distance_to(score: float) -> tuple[float, float]:
+    """Conviction points to the BUY line below and the SELL line above (negative once crossed)."""
+    return score + CONVICTION_WEAK, CONVICTION_WEAK - score

@@ -15,8 +15,8 @@ import pytest
 os.environ["GOOGLE_SHEET_URL"] = ""
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import correl  # noqa: E402
-
+from aarambh import data
+from aarambh import engine as core
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Fixtures
@@ -46,7 +46,7 @@ def iid_series() -> np.ndarray:
 class TestConformalZScores:
     def test_unit_scale_on_iid_normal(self, iid_series):
         """z should be ~N(0,1) on iid normal input, not shrunk by ~2.9x."""
-        z, _, _ = correl.compute_conformal_zscores(iid_series, window=250)
+        z, _, _ = core.compute_conformal_zscores(iid_series, window=250)
         z = z[np.isfinite(z)]
         assert 0.9 < np.std(z) < 1.15, f"std(z) = {np.std(z):.3f}, expected ~1.0"
 
@@ -58,18 +58,18 @@ class TestConformalZScores:
         never occur.
         """
         for lb in (50, 100):
-            z, _, _ = correl.compute_conformal_zscores(ar1_series, window=lb)
+            z, _, _ = core.compute_conformal_zscores(ar1_series, window=lb)
             z = z[np.isfinite(z)]
-            rate = float(np.mean(np.abs(z) > correl.Z_EXTREME))
-            assert rate > 0.001, f"{lb}D: |z|>{correl.Z_EXTREME} fires {rate:.4%}"
+            rate = float(np.mean(np.abs(z) > core.Z_EXTREME))
+            assert rate > 0.001, f"{lb}D: |z|>{core.Z_EXTREME} fires {rate:.4%}"
 
     def test_lookbacks_comparable_on_iid(self, iid_series):
         """Firing rates must be the same order of magnitude across lookbacks."""
         rates = {}
-        for lb in correl.LOOKBACK_WINDOWS:
-            z, _, _ = correl.compute_conformal_zscores(iid_series, window=lb)
+        for lb in core.LOOKBACK_WINDOWS:
+            z, _, _ = core.compute_conformal_zscores(iid_series, window=lb)
             z = z[np.isfinite(z)]
-            rates[lb] = float(np.mean(np.abs(z) > correl.Z_THRESHOLD))
+            rates[lb] = float(np.mean(np.abs(z) > core.Z_THRESHOLD))
         spread = max(rates.values()) / max(min(rates.values()), 1e-9)
         assert spread < 2.5, f"firing-rate spread {spread:.1f}x across lookbacks: {rates}"
 
@@ -84,8 +84,8 @@ class TestConformalZScores:
         noisiest member.
         """
         stds = {}
-        for lb in correl.LOOKBACK_WINDOWS:
-            z, _, _ = correl.compute_conformal_zscores(ar1_series, window=lb)
+        for lb in core.LOOKBACK_WINDOWS:
+            z, _, _ = core.compute_conformal_zscores(ar1_series, window=lb)
             z = z[np.isfinite(z)]
             stds[lb] = float(np.std(z))
         spread = max(stds.values()) / max(min(stds.values()), 1e-9)
@@ -93,18 +93,18 @@ class TestConformalZScores:
 
     def test_extremes_reachable_at_every_lookback(self, ar1_series):
         """No lookback may be structurally unable to reach an extreme."""
-        for lb in correl.LOOKBACK_WINDOWS:
-            z, _, _ = correl.compute_conformal_zscores(ar1_series, window=lb)
+        for lb in core.LOOKBACK_WINDOWS:
+            z, _, _ = core.compute_conformal_zscores(ar1_series, window=lb)
             z = z[np.isfinite(z)]
-            rate = float(np.mean(np.abs(z) > correl.Z_EXTREME))
-            assert rate > 0.0005, f"{lb}D: |z|>{correl.Z_EXTREME} fires {rate:.4%}"
+            rate = float(np.mean(np.abs(z) > core.Z_EXTREME))
+            assert rate > 0.0005, f"{lb}D: |z|>{core.Z_EXTREME} fires {rate:.4%}"
 
     def test_scale_window_is_overridable(self, ar1_series):
         """scale_window=window must recover the coupled single-window behaviour."""
-        coupled, _, _ = correl.compute_conformal_zscores(
+        coupled, _, _ = core.compute_conformal_zscores(
             ar1_series, window=20, scale_window=20
         )
-        decoupled, _, _ = correl.compute_conformal_zscores(ar1_series, window=20)
+        decoupled, _, _ = core.compute_conformal_zscores(ar1_series, window=20)
         assert not np.allclose(
             coupled[np.isfinite(coupled)][:500],
             decoupled[np.isfinite(decoupled)][:500],
@@ -114,8 +114,8 @@ class TestConformalZScores:
         """The scale window must also be strictly backward-looking."""
         spiked = ar1_series.copy()
         spiked[1500] = 500.0
-        z_base, _, _ = correl.compute_conformal_zscores(ar1_series, window=20)
-        z_spiked, _, _ = correl.compute_conformal_zscores(spiked, window=20)
+        z_base, _, _ = core.compute_conformal_zscores(ar1_series, window=20)
+        z_spiked, _, _ = core.compute_conformal_zscores(spiked, window=20)
         np.testing.assert_allclose(z_base[:1500], z_spiked[:1500], equal_nan=True)
 
     def test_no_look_ahead(self):
@@ -123,13 +123,13 @@ class TestConformalZScores:
         base = np.ones(300)
         spiked = base.copy()
         spiked[200] = 50.0
-        z_base, _, _ = correl.compute_conformal_zscores(base, window=20)
-        z_spiked, _, _ = correl.compute_conformal_zscores(spiked, window=20)
+        z_base, _, _ = core.compute_conformal_zscores(base, window=20)
+        z_spiked, _, _ = core.compute_conformal_zscores(spiked, window=20)
         np.testing.assert_allclose(z_base[:200], z_spiked[:200], equal_nan=True)
 
     def test_conformal_interval_still_alpha_level(self, iid_series):
         """The returned bounds remain the 2.5/97.5 conformal interval."""
-        _, lo, hi = correl.compute_conformal_zscores(iid_series, window=500, alpha=0.05)
+        _, lo, hi = core.compute_conformal_zscores(iid_series, window=500, alpha=0.05)
         valid = np.isfinite(lo) & np.isfinite(hi)
         assert np.all(hi[valid] > lo[valid])
         # ~3.92 sigma wide under normality
@@ -149,7 +149,7 @@ class TestDriftDiffusionFilter:
         """
         for c in (-80.0, -40.0, 25.0, 60.0):
             obs = np.full(600, c)
-            filtered, _, _ = correl.drift_diffusion_filter(obs)
+            filtered, _, _ = core.drift_diffusion_filter(obs)
             assert filtered[-1] == pytest.approx(c, rel=1e-3), (
                 f"input {c} settled at {filtered[-1]:.2f}"
             )
@@ -158,8 +158,8 @@ class TestDriftDiffusionFilter:
         """Filter must implement s_t = (1-lambda)s_{t-1} + lambda*drift_t."""
         rng = np.random.default_rng(3)
         obs = rng.standard_normal(200) * 30
-        filtered, _, _ = correl.drift_diffusion_filter(obs)
-        lam, scale = correl.DDM_LEAK_RATE, correl.DDM_DRIFT_SCALE
+        filtered, _, _ = core.drift_diffusion_filter(obs)
+        lam, scale = core.DDM_LEAK_RATE, core.DDM_DRIFT_SCALE
         expected = filtered[0]
         for i in range(1, len(obs)):
             expected = (1 - lam) * expected + lam * obs[i] * scale
@@ -171,8 +171,8 @@ class TestDriftDiffusionFilter:
         rng = np.random.default_rng(4)
         noisy = 30.0 + rng.standard_normal(1500) * 40.0
 
-        _, _, var_calm = correl.drift_diffusion_filter(calm)
-        _, _, var_noisy = correl.drift_diffusion_filter(noisy)
+        _, _, var_calm = core.drift_diffusion_filter(calm)
+        _, _, var_noisy = core.drift_diffusion_filter(noisy)
 
         tail_calm = float(np.mean(var_calm[-500:]))
         tail_noisy = float(np.mean(var_noisy[-500:]))
@@ -181,10 +181,10 @@ class TestDriftDiffusionFilter:
         )
 
     def test_handles_nan_and_empty(self):
-        filtered, _, _ = correl.drift_diffusion_filter(np.array([]))
+        filtered, _, _ = core.drift_diffusion_filter(np.array([]))
         assert filtered.size == 0
         obs = np.array([10.0, np.nan, 10.0, np.nan, 10.0])
-        filtered, _, var = correl.drift_diffusion_filter(obs)
+        filtered, _, var = core.drift_diffusion_filter(obs)
         assert np.all(np.isfinite(filtered)) and np.all(var > 0)
 
 
@@ -206,57 +206,57 @@ class TestSignalEdge:
         hits = 0
         for _ in range(200):
             fwd = pd.Series(rng.standard_normal(1520)).rolling(20).sum().dropna().to_numpy()
-            hits += correl.signal_edge(fwd, _persistent_signal(rng, len(fwd)), 20)["p_value"] < 0.05
+            hits += core.signal_edge(fwd, _persistent_signal(rng, len(fwd)), 20)["p_value"] < 0.05
         assert hits / 200 < 0.10
 
     def test_finds_a_planted_edge(self):
         rng = np.random.default_rng(6)
         on = _persistent_signal(rng, 3000)
         fwd = rng.standard_normal(3000) + 1.0 * on
-        result = correl.signal_edge(fwd, on, 5)
+        result = core.signal_edge(fwd, on, 5)
         assert result["p_value"] < 0.01
         assert result["excess"] == pytest.approx(fwd[on].mean() - fwd.mean())
 
     def test_clustered_days_are_one_episode(self):
         on = np.zeros(500, dtype=bool)
         on[100:140] = on[145:150] = on[300:310] = True
-        result = correl.signal_edge(np.random.default_rng(0).standard_normal(500), on, 10)
+        result = core.signal_edge(np.random.default_rng(0).standard_normal(500), on, 10)
         assert (result["count"], result["episodes"]) == (55, 2)
         assert result["p_value"] == 1.0, "two episodes cannot support a claim"
 
     def test_degenerate_inputs(self):
-        assert correl.signal_edge(np.array([]), np.array([]), 5)["p_value"] == 1.0
-        assert correl.signal_edge(np.full(50, np.nan), np.ones(50), 5)["count"] == 0
-        assert correl.signal_edge(np.ones(50), np.zeros(50), 5)["excess"] == 0.0
+        assert core.signal_edge(np.array([]), np.array([]), 5)["p_value"] == 1.0
+        assert core.signal_edge(np.full(50, np.nan), np.ones(50), 5)["count"] == 0
+        assert core.signal_edge(np.ones(50), np.zeros(50), 5)["excess"] == 0.0
 
     def test_luck_limit_matches_the_p_value(self):
         """The grey bar on the chart and the p-value must tell the same story."""
         rng = np.random.default_rng(7)
         for strength in (0.0, 0.1, 0.2, 0.3, 0.5):
             on = _persistent_signal(rng, 2000)
-            r = correl.signal_edge(rng.standard_normal(2000) + strength * on, on, 5)
+            r = core.signal_edge(rng.standard_normal(2000) + strength * on, on, 5)
             assert (abs(r["excess"]) > r["luck_limit"]) == (r["p_value"] < 0.05 / 6)
 
     def test_episodes_group_nearby_days_by_side(self):
         score = np.zeros(200)
         score[10:15] = score[25:30] = -30
         score[60:62] = 45
-        assert correl.signal_episodes(score) == [
+        assert core.signal_episodes(score) == [
             {"signal": "BUY", "start": 10, "end": 29, "days": 10},
             {"signal": "SELL", "start": 60, "end": 61, "days": 2},
         ]
 
     def test_holm(self):
-        assert correl.holm_adjust([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
-        assert correl.holm_adjust([0.9, 0.8]) == pytest.approx([1.0, 1.0])
+        assert core.holm_adjust([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+        assert core.holm_adjust([0.9, 0.8]) == pytest.approx([1.0, 1.0])
 
     def test_one_classification_everywhere(self):
         expected = {-61: ("BUY", "STRONG", "STRONGLY OVERSOLD"), -41: ("BUY", "MODERATE", "OVERSOLD"),
                     -21: ("BUY", "WEAK", "OVERSOLD"), 20: ("HOLD", "NEUTRAL", "NEUTRAL"),
                     21: ("SELL", "WEAK", "OVERBOUGHT"), 61: ("SELL", "STRONG", "STRONGLY OVERBOUGHT")}
         for score, answer in expected.items():
-            assert correl.classify_conviction(score) == answer
-        assert correl.classify_conviction(float("nan"))[0] == "HOLD"
+            assert core.classify_conviction(score) == answer
+        assert core.classify_conviction(float("nan"))[0] == "HOLD"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -275,21 +275,21 @@ class TestResidualDynamics:
     def test_ar1_bias_is_removed_not_doubled(self, a):
         """OLS underestimates persistence; the correction must push it back up."""
         rng = np.random.default_rng(1)
-        est = np.mean([np.exp(-correl.ornstein_uhlenbeck_estimate(_ar1(rng, a, 250))[0]) for _ in range(200)])
+        est = np.mean([np.exp(-core.ornstein_uhlenbeck_estimate(_ar1(rng, a, 250))[0]) for _ in range(200)])
         assert est == pytest.approx(a, abs=0.01)
 
     def test_mean_and_volatility_recovered(self):
         rng = np.random.default_rng(2)
-        theta, mu, sigma = correl.ornstein_uhlenbeck_estimate(5 + _ar1(rng, 0.9, 20000))
+        theta, mu, sigma = core.ornstein_uhlenbeck_estimate(5 + _ar1(rng, 0.9, 20000))
         assert mu == pytest.approx(5, abs=0.3)
         assert sigma / np.sqrt(2 * theta) == pytest.approx(1 / np.sqrt(1 - 0.81), rel=0.05)
 
     def test_hurst_separates_reverting_from_random_walk(self):
         rng = np.random.default_rng(3)
-        assert correl.hurst_dfa(_ar1(rng, 0.7, 4000)) < 0.2
-        assert correl.hurst_dfa(np.cumsum(rng.standard_normal(8000))) == pytest.approx(0.5, abs=0.1)
+        assert core.hurst_dfa(_ar1(rng, 0.7, 4000)) < 0.2
+        assert core.hurst_dfa(np.cumsum(rng.standard_normal(8000))) == pytest.approx(0.5, abs=0.1)
         trending = np.cumsum(_ar1(rng, 0.995, 4000))
-        assert correl.hurst_dfa(trending) > 0.7
+        assert core.hurst_dfa(trending) > 0.7
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -308,7 +308,7 @@ class TestDependencyGuards:
             available = True
         except ImportError:
             available = False
-        assert correl._HAS_STATSMODELS == available
+        assert core._HAS_STATSMODELS == available
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -323,22 +323,22 @@ class TestParseDates:
         row with a day above 12 -- 3,054 of 5,042 rows in the default sheet.
         """
         dates = pd.Series(["08/06/2006", "15/06/2006", "22/06/2006", "28/07/2006"])
-        parsed = correl.parse_dates(dates)
+        parsed = data.parse_dates(dates)
         assert parsed.notna().all()
         assert parsed.is_monotonic_increasing
         assert parsed.iloc[0] == pd.Timestamp("2006-06-08")
         assert parsed.iloc[3] == pd.Timestamp("2006-07-28")
 
     def test_iso_column(self):
-        parsed = correl.parse_dates(pd.Series(["2020-01-02", "2020-01-03"]))
+        parsed = data.parse_dates(pd.Series(["2020-01-02", "2020-01-03"]))
         assert parsed.iloc[0] == pd.Timestamp("2020-01-02")
 
     def test_already_datetime_passthrough(self):
         src = pd.Series(pd.to_datetime(["2020-01-02", "2020-01-03"]))
-        pd.testing.assert_series_equal(correl.parse_dates(src), src)
+        pd.testing.assert_series_equal(data.parse_dates(src), src)
 
     def test_all_empty(self):
-        assert correl.parse_dates(pd.Series(["", "", ""])).isna().all()
+        assert data.parse_dates(pd.Series(["", "", ""])).isna().all()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -373,7 +373,7 @@ def synthetic_panel() -> pd.DataFrame:
 
 def _fit_synthetic(panel, features=("IN10Y", "IN02Y", "AD_RATIO"), progress=None):
     features = list(features)
-    return correl.FairValueEngine().fit(
+    return core.FairValueEngine().fit(
         panel[features].to_numpy(dtype=float), panel["NIFTY50_PE"].to_numpy(dtype=float),
         feature_names=features, progress_callback=progress,
     )
@@ -415,14 +415,14 @@ class TestEngineEndToEnd:
     def test_signal_is_self_consistent(self, fitted):
         sig = fitted.get_current_signal()
         score = sig["conviction_score"]
-        if score < -correl.CONVICTION_WEAK:
+        if score < -core.CONVICTION_WEAK:
             assert sig["signal"] == "BUY"
-        elif score > correl.CONVICTION_WEAK:
+        elif score > core.CONVICTION_WEAK:
             assert sig["signal"] == "SELL"
         else:
             assert sig["signal"] == "HOLD"
 
-    @pytest.mark.skipif(not correl._HAS_STATSMODELS, reason="statsmodels unavailable")
+    @pytest.mark.skipif(not core._HAS_STATSMODELS, reason="statsmodels unavailable")
     def test_stationarity_tests_actually_run(self, fitted):
         """While adfuller shared a try block with a dead import it never ran."""
         assert 0.0 <= fitted.ou_params["adf_pvalue"] < 0.05
@@ -450,7 +450,7 @@ class TestEngineEndToEnd:
         without = _fit_synthetic(late)
         np.testing.assert_array_equal(with_late.predictions[:300], without.predictions[:300])
         assert "LATE" in with_late.latest_feature_impacts
-        assert np.isfinite(with_late.predictions[correl.MIN_TRAIN_SIZE:]).all()
+        assert np.isfinite(with_late.predictions[core.MIN_TRAIN_SIZE:]).all()
 
     def test_progress_never_goes_backwards(self, synthetic_panel):
         seen = []
@@ -459,9 +459,9 @@ class TestEngineEndToEnd:
 
     def test_performance_is_scored_with_the_live_rule(self, fitted):
         perf = fitted.get_signal_performance()
-        score = fitted.ts_data["ConvictionBounded"].to_numpy()[correl.PERFORMANCE_BURN_IN:]
-        live = np.array([correl.classify_conviction(s)[0] for s in score])
-        for h in correl.FORWARD_HORIZONS:
+        score = fitted.ts_data["ConvictionBounded"].to_numpy()[core.PERFORMANCE_BURN_IN:]
+        live = np.array([core.classify_conviction(s)[0] for s in score])
+        for h in core.FORWARD_HORIZONS:
             assert perf[h]["buy"]["count"] == (live[: -(h + 1)] == "BUY").sum()
             assert perf[h]["sell"]["count"] == (live[: -(h + 1)] == "SELL").sum()
             assert perf[h]["simple"]["count"] > 0
@@ -488,7 +488,7 @@ class TestCircularPredictors:
 
     def test_flags_exact_reciprocal(self, frame):
         """An earnings-yield column against a PE target is exactly 1/PE."""
-        flagged = dict(correl.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
+        flagged = dict(core.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
         assert "EY" in flagged
         assert flagged["EY"] > 0.99
 
@@ -497,17 +497,17 @@ class TestCircularPredictors:
 
         Measured on the real 2006-2026 sheet, corr(PE, PB) = 0.28.
         """
-        flagged = dict(correl.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
+        flagged = dict(core.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
         assert "PB" not in flagged
         assert "YIELD" not in flagged
 
     def test_handles_missing_and_short_columns(self, frame):
-        assert correl.find_circular_predictors(frame, "NOPE", ["PB"]) == []
-        assert correl.find_circular_predictors(frame, "PE", ["ABSENT"]) == []
-        assert correl.find_circular_predictors(frame.head(5), "PE", ["EY"]) == []
+        assert core.find_circular_predictors(frame, "NOPE", ["PB"]) == []
+        assert core.find_circular_predictors(frame, "PE", ["ABSENT"]) == []
+        assert core.find_circular_predictors(frame.head(5), "PE", ["EY"]) == []
 
     def test_target_never_flags_itself(self, frame):
-        assert correl.find_circular_predictors(frame, "PE", ["PE"]) == []
+        assert core.find_circular_predictors(frame, "PE", ["PE"]) == []
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -533,7 +533,7 @@ class TestBenchmarkPerformance:
     @staticmethod
     def _fit(panel, with_benchmark: bool):
         feats = ["IN10Y", "AD_RATIO"]
-        engine = correl.FairValueEngine()
+        engine = core.FairValueEngine()
         engine.fit(
             panel[feats].to_numpy(float),
             panel["NIFTY50_PE"].to_numpy(float),
@@ -561,7 +561,7 @@ class TestBenchmarkPerformance:
     def test_excess_is_return_minus_buy_and_hold(self, panel_with_benchmark):
         """The headline number must be excess, not the drift-inflated raw return."""
         perf = self._fit(panel_with_benchmark, True).get_signal_performance()
-        for h in correl.FORWARD_HORIZONS:
+        for h in core.FORWARD_HORIZONS:
             p = perf[h]
             assert p["buy"]["count"] and p["sell"]["count"]
             assert p["buy"]["excess"] == pytest.approx(p["buy"]["avg"] - p["bench_avg"], abs=1e-9)
@@ -578,12 +578,12 @@ class TestBenchmarkPerformance:
         for _ in range(200):
             price = np.exp(np.cumsum(rng.standard_normal(n) * 0.008 + 0.0004))
             p_values = []
-            for h in correl.FORWARD_HORIZONS:
+            for h in core.FORWARD_HORIZONS:
                 fwd = np.full(n, np.nan)
                 fwd[: n - h - 1] = price[1 + h:] / price[1:-h] - 1
-                for on in (score < -correl.CONVICTION_WEAK, score > correl.CONVICTION_WEAK):
-                    p_values.append(correl.signal_edge(fwd, on, h)["p_value"])
-            alarms += min(correl.holm_adjust(p_values)) < 0.05
+                for on in (score < -core.CONVICTION_WEAK, score > core.CONVICTION_WEAK):
+                    p_values.append(core.signal_edge(fwd, on, h)["p_value"])
+            alarms += min(core.holm_adjust(p_values)) < 0.05
         assert alarms / 200 <= 0.11
 
     def test_returns_start_the_day_after_the_signal(self, panel_with_benchmark):
@@ -595,7 +595,7 @@ class TestBenchmarkPerformance:
 
     def test_benchmark_length_mismatch_ignored(self, panel_with_benchmark):
         feats = ["IN10Y", "AD_RATIO"]
-        engine = correl.FairValueEngine()
+        engine = core.FairValueEngine()
         engine.fit(
             panel_with_benchmark[feats].to_numpy(float),
             panel_with_benchmark["NIFTY50_PE"].to_numpy(float),
@@ -613,14 +613,14 @@ class TestBenchmarkPerformance:
 class TestCleaning:
     def test_gaps_fill_forwards_only(self):
         df = pd.DataFrame({"PE": [1.0, np.nan, 3.0, 4.0], "Y": [np.nan, np.nan, 7.0, np.nan]})
-        out = correl.clean_data(df, "PE", ["Y"])
+        out = data.clean_data(df, "PE", ["Y"])
         assert out["PE"].tolist() == [1.0, 1.0, 3.0, 4.0]
         assert out["Y"].isna().tolist() == [True, True, False, False]
 
     def test_percent_and_thousands_text_becomes_numeric(self):
         df = pd.DataFrame({"EY": ["4.86%", "-2.1%", None], "P": ["25,280.4", "1", ""],
                            "NOTE": ["a", "b", "3"], "DATE": ["01/02/2024", "02/02/2024", "03/02/2024"]})
-        out = correl.coerce_numeric_text(df)
+        out = data.coerce_numeric_text(df)
         assert out["EY"].iloc[:2].tolist() == [4.86, -2.1]
         assert out["P"].iloc[0] == 25280.4
         assert out["NOTE"].tolist() == ["a", "b", "3"] and out["DATE"].iloc[0] == "01/02/2024"
@@ -631,7 +631,7 @@ class TestCleaning:
         price = 100 * np.exp(np.cumsum(steps))
         pe = price / 5
         pe[250:] *= 0.82
-        adjusted, breaks = correl.splice_definition_breaks(pe, price)
+        adjusted, breaks = data.splice_definition_breaks(pe, price)
         assert breaks == [250]
         np.testing.assert_allclose(adjusted[250:], pe[250:])
         np.testing.assert_allclose(adjusted / price, adjusted[-1] / price[-1])
@@ -640,5 +640,5 @@ class TestCleaning:
         rng = np.random.default_rng(9)
         price = 100 * np.exp(np.cumsum(rng.standard_normal(400) * 0.01))
         unrelated = np.exp(rng.standard_normal(400))  # jumps constantly, not a price ratio
-        assert correl.splice_definition_breaks(unrelated, price)[1] == []
-        assert correl.splice_definition_breaks(price, None)[1] == []
+        assert data.splice_definition_breaks(unrelated, price)[1] == []
+        assert data.splice_definition_breaks(price, None)[1] == []
