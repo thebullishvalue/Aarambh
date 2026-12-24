@@ -1,34 +1,34 @@
 # -*- coding: utf-8 -*-
 """
-AARAMBH (आरंभ) v3.4.0 — Fair Value Breadth
-A @thebullishvalue Product
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+AARAMBH (आरंभ) — Fair Value Breadth | A @thebullishvalue Product
 
-Walk-forward valuation analysis for market reversals. Identifies where market 
-turns BEGIN using out-of-sample ensemble fair value modeling, Ornstein-Uhlenbeck 
-mean-reversion physics with Andrews (1993) median-unbiased estimation, and 
-leaky-integrator smoothing of breadth conviction.
+Compares a target (by default the NIFTY 50 PE) with what its predictors imply,
+measures how unusual the gap is across five lookbacks, and shows what the index
+actually did after similar readings.
 
-Architecture:
-    1. Mathematical Primitives   — OU estimation, DDM filter, Hurst exponent (DFA)
-    2. Statistical Tests         — Andrews MU estimator, Bai-Perron breaks, KPSS/ADF
-    3. FairValueEngine           — Walk-forward regression + all downstream analytics
-    4. Data Utilities            — Loading, cleaning, chart theming
-    5. UI Rendering              — Landing page, 4-tab dashboard, footer
-    6. Main Application          — Sidebar config, engine orchestration, tab layout
-
+Layout of this file:
+    1. Mathematical primitives   — OU estimate, leaky integrator, DFA Hurst, z-scores
+    2. Signal statistics         — placebo test, Holm adjustment, conviction classes
+    3. FairValueEngine           — walk-forward ensemble and everything derived from it
+    4. Data utilities            — sheet loader, date parsing, cleaning, splicing
+    5. Background analysis jobs  — one engine run per distinct input, shared by sessions
+    6. UI rendering and main()
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 import os
 import re
+import threading
 import time
 import warnings
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -36,47 +36,27 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 from scipy import stats
+from sklearn.decomposition import PCA
+from sklearn.linear_model import ElasticNetCV, HuberRegressor, LinearRegression, RidgeCV
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", message=".*sklearn.utils.parallel.delayed.*", category=UserWarning)
-try:
-    from sklearn.exceptions import ConvergenceWarning
-    warnings.filterwarnings("ignore", category=ConvergenceWarning)
-except ImportError:
-    pass
 
 # ── Optional Dependencies ────────────────────────────────────────────────────
 
 try:
-    import statsmodels.api as _sm
     from statsmodels.tsa.stattools import adfuller, kpss
     _HAS_STATSMODELS = True
 except ImportError:
     _HAS_STATSMODELS = False
-
-# Bai-Perron is NOT distributed with statsmodels: there is no
-# `statsmodels.tsa.regime_switching.bai_perron` module in any release. Importing it
-# alongside adfuller/kpss silently disabled ADF, KPSS and the DFA Hurst guard (which
-# gates on adf_pvalue), so three advertised pipeline stages never executed. The flag
-# below keeps break detection honest until a vetted implementation is wired in.
-_HAS_BREAK_TEST = False
-
-try:
-    from sklearn.decomposition import PCA
-    from sklearn.linear_model import ElasticNetCV, HuberRegressor, LinearRegression, RidgeCV
-    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-    from sklearn.preprocessing import StandardScaler
-    _HAS_SKLEARN = True
-except ImportError:
-    _HAS_SKLEARN = False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 PRODUCT_NAME = "Aarambh"
 COMPANY = "@thebullishvalue"
 
@@ -88,8 +68,25 @@ REFIT_INTERVAL = 5
 RIDGE_ALPHAS = (0.01, 0.1, 1.0, 10.0, 100.0)
 HUBER_EPSILON = 1.35
 HUBER_MAX_ITER = 500
+DECAY_HALF_LIFE = 252.0  # training rows lose half their weight every ~1 year
+ENSEMBLE_MEMBERS = ("ridge", "huber", "elasticnet", "pca_wls")
+WEIGHT_WINDOW = 60       # trailing out-of-sample rows used to weight members
+WEIGHT_MIN_ROWS = 10
+WEIGHT_FLOOR = 0.05
 OU_PROJECTION_DAYS = 90
+OU_WINDOW = 252          # rows behind the "current" half-life
 MIN_DATA_POINTS = 80
+FORWARD_HORIZONS = (5, 10, 20)
+PERFORMANCE_BURN_IN = 80  # rows skipped before scoring signals
+PLACEBO_MIN_SHIFT = 60
+SIMPLE_RULE_HALF_LIFE = 60  # model-free yardstick: target vs its own trailing average
+
+# A one-day target move this much larger than the benchmark's is a change in how
+# the ratio is defined, not in valuation. On the NIFTY sheet it isolates exactly
+# one row: 31 Mar 2021 (PE 40.43 -> 33.20, index -1%), when NSE moved the index PE
+# to consolidated earnings. Left alone it produced weeks of false BUY signals.
+DEFINITION_BREAK_LIMIT = 0.10
+DIVERGENCE_RECENT_ROWS = 5
 
 # Signal thresholds (conviction score → signal mapping)
 CONVICTION_STRONG = 60
@@ -117,43 +114,27 @@ STALENESS_DAYS = 3
 # Timeframe filter mapping (trading days)
 TIMEFRAME_TRADING_DAYS = {"1M": 21, "6M": 126, "1Y": 252, "2Y": 504}
 
-# Default predictors for NIFTY50 use case.
+# Default predictors for NIFTY50 use case, mirroring the source sheet's own picks.
 #
-# PE, PB and DY all share price, so in principle PE/PB = 1/ROE and PE*DY = payout
-# ratio, and regressing PE on PB and DY risks collapsing into an accounting
-# identity. Measured on the 2006-2026 NIFTY sheet (5,073 obs) that risk does NOT
-# materialise: corr(PE, PB) = 0.28, because ROE and payout move substantially over
-# two decades. Dropping them measurably DEGRADES the signal -- R^2 vs random walk
-# falls from -13.6 to -31.3, and the BUY-side excess return over buy-and-hold goes
-# from p ~ 0.04 to insignificant. They stay in by measurement, not by assumption.
-#
-# The guard that matters is CIRCULARITY_CORR_LIMIT below, which flags a predictor
-# that really is a restatement of the target (e.g. an earnings-yield column, which
-# is exactly 1/PE) rather than one that merely shares a price term.
+# PB and DY share the index price with PE. With them in, fair value moves with
+# price, so the gap mostly measures earnings against book value and dividends;
+# without them it measures PE against yields and breadth. Neither has a proven
+# edge, and the difference between them is not statistically distinguishable
+# (20-day BUY excess +1.41% vs +0.79%, p = 0.34). It is a choice of question.
 DEFAULT_PREDICTORS = (
     "AD_RATIO", "COUNT", "REL_AD_RATIO", "REL_BREADTH",
     "IN10Y", "IN02Y", "IN30Y", "INIRYY", "REPO",
     "US02Y", "US10Y", "US30Y", "NIFTY50_DY", "NIFTY50_PB",
 )
 
-# A predictor correlated with the target (or its reciprocal) above this is treated
-# as a restatement of it, not an explanation of it, and the app warns. 0.95 passes
-# legitimately price-linked ratios such as PB (0.28 here) while catching an
-# identity such as earnings yield.
+# A predictor correlated with the target or its reciprocal at or above this is the
+# target restated (an earnings-yield column is exactly 1/PE), and blocks the run.
 CIRCULARITY_CORR_LIMIT = 0.95
 
 # Benchmark price column used to validate signals against forward RETURNS rather
 # than forward change in the target. A fair-value signal on a PE ratio is only
 # interesting if it says something about the index.
 DEFAULT_BENCHMARK = "NIFTY"
-
-# Google Sheets URL. Resolved lazily by get_default_sheet_url(): reading
-# `st.secrets` is itself a Streamlit command, and when no secrets.toml exists it
-# emits a UI message. Doing that at import time ran a Streamlit command BEFORE
-# st.set_page_config() below, so the app died on startup with
-# StreamlitSetPageConfigMustBeFirstCommandError on every deployment without a
-# secrets file -- including the .env local-development path the README documents.
-DEFAULT_SHEET_URL = os.environ.get("GOOGLE_SHEET_URL", "")
 
 # Chart theme
 CHART_BG = "#1A1A1A"
@@ -169,7 +150,7 @@ COLOR_CYAN = "#06b6d4"
 COLOR_AMBER = "#f59e0b"
 COLOR_MUTED = "#888888"
 
-# DDM parameters (calibrated for daily conviction series)
+# Leaky integrator behind smoothed conviction ("DDM" is its historical name)
 DDM_LEAK_RATE = 0.08
 # Unity gain: the filter smooths the raw conviction series without rescaling it, so
 # ConvictionScore stays on the same 0-100 scale as the CONVICTION_* thresholds above.
@@ -372,11 +353,14 @@ st.markdown("""
     .stButton>button { border: 2px solid var(--primary-color); background: transparent; color: var(--primary-color); font-weight: 700; border-radius: 12px; padding: 0.75rem 2rem; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); text-transform: uppercase; letter-spacing: 0.5px; }
     .stButton>button:hover { box-shadow: 0 0 25px rgba(var(--primary-rgb), 0.6); background: var(--primary-color); color: #1A1A1A; transform: translateY(-2px); }
 
+    .stButton>button[kind="primary"] { background: var(--primary-color); color: #1A1A1A; }
+    .stButton>button:disabled { opacity: 0.4; }
+
     .stTabs [data-baseweb="tab-list"] { gap: 24px; background: transparent; }
     .stTabs [data-baseweb="tab"] { color: var(--text-muted); border-bottom: 2px solid transparent; background: transparent; font-weight: 600; }
     .stTabs [aria-selected="true"] { color: var(--primary-color); border-bottom: 2px solid var(--primary-color); background: transparent !important; }
 
-    .stPlotlyChart { border-radius: 12px; background-color: var(--secondary-background-color); padding: 10px; border: 1px solid var(--border-color); box-shadow: 0 0 25px rgba(var(--primary-rgb), 0.1); }
+    .stPlotlyChart { border-radius: 12px; background-color: var(--secondary-background-color); padding: 10px 0; overflow: hidden; border: 1px solid var(--border-color); box-shadow: 0 0 25px rgba(var(--primary-rgb), 0.1); }
     .stDataFrame { border-radius: 12px; background-color: var(--secondary-background-color); border: 1px solid var(--border-color); }
     
     /* Table Styling (Swing System Design) */
@@ -434,62 +418,42 @@ def ornstein_uhlenbeck_estimate(
     series: np.ndarray,
     dt: float = 1.0,
 ) -> tuple[float, float, float]:
-    """Estimate OU process parameters via AR(1) regression with Andrews MU correction.
+    """Estimate OU parameters from a bias-corrected AR(1) regression.
 
-    Model: dx = θ(μ − x)dt + σdW
+    Model: dx = θ(μ − x)dt + σdW, whose exact discretisation is an AR(1) with
+    a = exp(−θ·dt) and innovation variance σ²(1 − a²)/(2θ).
 
-    Uses Andrews (1993) median-unbiased estimator for near-unit-root cases.
+    OLS underestimates ``a`` by about (1 + 3a)/n (Kendall, 1954), so the
+    correction ADDS that amount. This is the first-order Kendall correction, not
+    Andrews' (1993) exact median-unbiased estimator.
 
     Returns:
         (theta, mu, sigma) — mean-reversion speed, equilibrium level, volatility.
     """
     x = np.asarray(series, dtype=np.float64)
     x = x[np.isfinite(x)]
+    n = len(x) - 1
 
-    if len(x) < 20:
-        if len(x) > 1:
-            return 0.05, 0.0, max(float(np.std(x)), 1e-6)
-        return 0.05, 0.0, 1.0
+    if n < 19:
+        scale = float(np.std(x)) if len(x) > 1 else 1.0
+        return 0.05, 0.0, max(scale, 1e-6)
 
-    x_lag = x[:-1]
-    x_curr = x[1:]
-    n = len(x_lag)
+    lag, curr = x[:-1], x[1:]
+    lag_c = lag - lag.mean()
+    denom = float(lag_c @ lag_c)
+    if denom < 1e-12:
+        return 0.05, float(np.mean(x)), 1e-6
 
-    sx = np.sum(x_lag)
-    sy = np.sum(x_curr)
-    sxx = np.dot(x_lag, x_lag)
-    sxy = np.dot(x_lag, x_curr)
+    a_ols = float(lag_c @ (curr - curr.mean())) / denom
+    a = float(np.clip(a_ols + (1 + 3 * a_ols) / n, 1e-3, 0.999))
+    theta = -np.log(a) / dt
 
-    denom = n * sxx - sx ** 2
-    if abs(denom) < 1e-12:
-        return 0.05, float(np.mean(x)), max(float(np.std(x)), 1e-6)
+    # The sample mean stays well-behaved as a → 1, where b/(1 − a) explodes.
+    mu = float(np.mean(x))
+    innovations = (curr - mu) - a * (lag - mu)
+    sigma = float(np.std(innovations)) * np.sqrt(2 * theta / (1 - a ** 2))
 
-    a = (n * sxy - sx * sy) / denom
-    b = (sy * sxx - sx * sxy) / denom
-    a = np.clip(a, 1e-6, 0.999)
-
-    # Andrews (1993) median-unbiased correction for AR(1) coefficient
-    # Handles near-unit-root cases better than jackknife (Tang & Chen, 2009)
-    if a > 0.95:
-        # Second-order correction for persistent series
-        a_corrected = a - (1 + 3 * a) / n - 3 * (1 + 3 * a) / (n ** 2)
-    else:
-        a_corrected = a - (1 + 3 * a) / n
-    
-    a = np.clip(a_corrected, 0.0, 0.999)
-
-    theta = -np.log(a) / dt if a > 1e-6 else 0.05
-    mu = b / (1 - a) if abs(1 - a) > 1e-6 else float(np.mean(x))
-
-    residuals = x_curr - a * x_lag - b
-    sigma_sq = np.var(residuals)
-    
-    if a > 0.98:
-        sigma = max(float(np.std(residuals)) * np.sqrt(2 * max(theta, 1e-4)), 1e-6)
-    else:
-        sigma = np.sqrt(max(sigma_sq * 2 * theta / (1 - a ** 2), 1e-12))
-
-    return max(float(theta), 1e-4), float(mu), max(float(sigma), 1e-6)
+    return float(theta), mu, max(float(sigma), 1e-6)
 
 
 def drift_diffusion_filter(
@@ -558,92 +522,43 @@ def drift_diffusion_filter(
     return filtered, np.zeros(n), variances
 
 
-def hurst_dfa(series: np.ndarray, min_scale: int = 4, max_scale: int | None = None) -> float:
-    """Hurst exponent via Detrended Fluctuation Analysis (DFA).
+def hurst_dfa(series: np.ndarray, min_scale: int = 10) -> float:
+    """Hurst exponent of a LEVEL series, by Detrended Fluctuation Analysis.
 
-    DFA is more robust than R/S for short, noisy series (Peng et al., 1994).
-    Uses proper lag range: min_scale = max(4, n/10), max_scale = n/4
+    DFA (Peng et al., 1994) is run on the series' increments, over log-spaced
+    window sizes from ``min_scale`` to n/4. Running it on the levels instead makes
+    any stationary series read ≈ 0.5, which looks like a random walk.
 
     Returns:
-        H < 0.5 → mean-reverting, H ≈ 0.5 → random walk, H > 0.5 → trending.
+        H < 0.5 → moves tend to reverse, ≈ 0.5 → random walk, > 0.5 → trending.
+        0.5 when the series is too short to say.
     """
     x = np.asarray(series, dtype=np.float64)
-    x = x[np.isfinite(x)]
-    n = len(x)
-    
-    if n < 30:
+    steps = np.diff(x[np.isfinite(x)])
+    n = len(steps)
+    max_scale = n // 4
+    if max_scale < 2 * min_scale:
         return 0.5
 
-    # Proper lag range per DFA literature
-    if max_scale is None:
-        max_scale = n // 4
-    min_scale = max(min_scale, n // 10)
-    
-    if min_scale >= max_scale:
-        return 0.5
+    profile = np.cumsum(steps - steps.mean())
+    log_scales, log_fluctuations = [], []
 
-    # Cumulative sum (profile)
-    y = np.cumsum(x - np.mean(x))
-
-    scales = range(min_scale, max_scale + 1, max(1, (max_scale - min_scale) // 15))
-    log_scales = []
-    log_fluctuations = []
-
-    for scale in scales:
-        # Split into non-overlapping windows of size 'scale'
-        n_windows = n // scale
-        if n_windows < 2:
-            continue
-
-        rms_errors = []
-        for i in range(n_windows):
-            segment = y[i * scale : (i + 1) * scale]
-            
-            # Linear detrending
-            x_seg = np.arange(scale)
-            slope, intercept = np.polyfit(x_seg, segment, 1)
-            trend = slope * x_seg + intercept
-            
-            # Fluctuation around trend
-            rms = np.sqrt(np.mean((segment - trend) ** 2))
-            if rms > 1e-10:
-                rms_errors.append(rms)
-
-        if rms_errors:
-            fluctuation = np.sqrt(np.mean(np.array(rms_errors) ** 2))
-            if fluctuation > 1e-10:
-                log_scales.append(np.log(scale))
-                log_fluctuations.append(np.log(fluctuation))
+    for scale in np.unique(np.geomspace(min_scale, max_scale, 16).astype(int)):
+        windows = profile[: n // scale * scale].reshape(-1, scale)
+        t = np.arange(scale) - (scale - 1) / 2
+        centred = windows - windows.mean(axis=1, keepdims=True)
+        slopes = centred @ t / (t @ t)
+        fluctuation = np.sqrt(np.mean((centred - np.outer(slopes, t)) ** 2))
+        if fluctuation > 1e-12:
+            log_scales.append(np.log(scale))
+            log_fluctuations.append(np.log(fluctuation))
 
     if len(log_scales) < 3:
         return 0.5
+    slope = stats.linregress(log_scales, log_fluctuations).slope
+    return float(np.clip(slope, 0.0, 1.0))
 
-    slope, _, _, _, _ = stats.linregress(log_scales, log_fluctuations)
-    return float(np.clip(slope, 0.01, 0.99))
 
-
-def detect_structural_breaks(
-    series: np.ndarray,
-    max_breaks: int = 3,
-    trim: float = 0.15,
-) -> list[int]:
-    """Structural breakpoint detection — NOT IMPLEMENTED.
-
-    This has always returned an empty list: it was written against
-    `statsmodels.tsa.regime_switching.bai_perron.BaiPerronTest`, which does not
-    exist in any statsmodels release, so the import failed and the guard short-
-    circuited on every call. Behaviour is unchanged; the claim is not.
-
-    Wiring in real detection is an open decision: either add `ruptures` as a
-    dependency (dynamic programming over breakpoints, closest to Bai-Perron 1998)
-    or implement the global DP search directly. Binary segmentation would be
-    easier but is a different estimator and must not be labelled Bai-Perron.
-
-    Returns:
-        Empty list. Callers treat "no breaks" as "do not reset the window".
-    """
-    del series, max_breaks, trim  # unused until an implementation is wired in
-    return []
 
 
 def compute_conformal_zscores(
@@ -756,60 +671,71 @@ def _detect_crossover_signals(z_scores: np.ndarray) -> tuple[np.ndarray, np.ndar
     return buy_signals, sell_signals
 
 
-def _compute_significance(
-    values: list[float],
-    overlap: int = 1,
-) -> dict[str, float]:
-    """Mean, t-statistic and p-value with a Newey-West HAC standard error.
+def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[str, float]:
+    """Forward return on signal days versus all days, with a placebo p-value.
 
-    Signal samples are daily but their forward windows overlap, so successive
-    observations are strongly serially correlated. The naive s/√n understates
-    the standard error by roughly √overlap (~4.5x at a 20-day horizon), which is
-    the difference between "significant" and "not" for most of these signals.
+    Signals arrive in runs lasting weeks and forward windows overlap, so the day
+    count wildly overstates the evidence. The test slides the whole signal history
+    along the return history through every offset. Each offset is a placebo with
+    exactly the same number of days and the same clustering but no information, and
+    the p-value is the share of placebos with an edge at least this large, in
+    either direction.
 
-    Args:
-        values: Realised forward changes at signal dates.
-        overlap: Forward horizon in periods. Sets the Bartlett lag truncation to
-            overlap - 1, the standard choice for overlapping returns.
+    ``episodes`` counts signal runs more than one horizon apart: the honest
+    sample size. ``excess`` is measured against holding throughout.
     """
-    n = len(values)
+    f = np.asarray(forward, dtype=np.float64)
+    on = np.asarray(active, dtype=bool)
+    ok = np.isfinite(f)
+    f, on = f[ok], on[ok]
+    n, k = len(f), int(on.sum())
 
-    if n < 3:
-        return {"mean": 0.0, "std": 0.0, "t_stat": 0.0, "p_value": 1.0, "n": n}
-
-    x = np.asarray(values, dtype=np.float64)
-    mean_val = float(np.mean(x))
-    std_val = float(np.std(x, ddof=1))
-
-    if std_val < 1e-10:
-        return {"mean": mean_val, "std": std_val, "t_stat": np.inf, "p_value": 0.0, "n": n}
-
-    # Newey-West long-run variance with a Bartlett kernel
-    e = x - mean_val
-    max_lag = min(max(int(overlap) - 1, 0), n - 2)
-    lrv = float(e @ e) / n
-    for lag in range(1, max_lag + 1):
-        gamma = float(e[lag:] @ e[:-lag]) / n
-        lrv += 2.0 * (1.0 - lag / (max_lag + 1.0)) * gamma
-
-    # A Bartlett-weighted estimate stays non-negative in theory but can round to
-    # zero or below on short samples; fall back to the iid variance if so.
-    if lrv <= 1e-12:
-        lrv = float(e @ e) / n
-
-    se = float(np.sqrt(max(lrv, 1e-12) / n))
-    t_stat = mean_val / se
-    # Effective sample size after accounting for overlap, for the t reference dist
-    dof = max(int(n / max(int(overlap), 1)) - 1, 1)
-    p_value = 2 * (1 - stats.t.cdf(abs(t_stat), dof))
-
-    return {
-        "mean": float(mean_val),
-        "std": float(std_val),
-        "t_stat": float(t_stat),
-        "p_value": float(p_value),
-        "n": n,
+    days = np.flatnonzero(on)
+    result = {
+        "count": k,
+        "episodes": int(1 + np.sum(np.diff(days) > horizon)) if k else 0,
+        "avg": float(f[on].mean()) if k else 0.0,
+        "excess": float(f[on].mean() - f.mean()) if k else 0.0,
+        "p_value": 1.0,
     }
+    if result["episodes"] < 3 or k == n:
+        return result
+
+    # Circular cross-correlation gives the edge at every offset at once.
+    spectrum = np.fft.rfft(f - f.mean()) * np.conj(np.fft.rfft(on.astype(float)))
+    edges = np.fft.irfft(spectrum, n) / k
+    skip = min(PLACEBO_MIN_SHIFT, n // 10)  # near-zero offsets are not placebos
+    placebo = np.abs(edges[skip : n - skip])
+    result["p_value"] = float((1 + np.sum(placebo >= abs(result["excess"]) - 1e-12)) / (1 + len(placebo)))
+    return result
+
+
+def holm_adjust(p_values: list[float]) -> list[float]:
+    """Holm step-down adjustment for testing several hypotheses at once."""
+    p = np.asarray(p_values, dtype=float)
+    order = np.argsort(p)
+    stepped = np.maximum.accumulate(p[order] * np.arange(len(p), 0, -1))
+    adjusted = np.empty_like(p)
+    adjusted[order] = np.minimum(stepped, 1.0)
+    return adjusted.tolist()
+
+
+def classify_conviction(score: float) -> tuple[str, str, str]:
+    """Map bounded conviction to (signal, strength, regime).
+
+    The single definition used by the signal card, the regime column, the
+    interpretation text and the track record, so what is measured is what is shown.
+    """
+    magnitude = abs(score)
+    if not magnitude > CONVICTION_WEAK:
+        return "HOLD", "NEUTRAL", "NEUTRAL"
+    strength = (
+        "STRONG" if magnitude > CONVICTION_STRONG
+        else "MODERATE" if magnitude > CONVICTION_MODERATE
+        else "WEAK"
+    )
+    signal, zone = ("BUY", "OVERSOLD") if score < 0 else ("SELL", "OVERBOUGHT")
+    return signal, strength, f"STRONGLY {zone}" if strength == "STRONG" else zone
 
 
 def find_circular_predictors(
@@ -865,6 +791,45 @@ def _apply_conviction_bounds(score: float, max_bound: float = 100.0) -> float:
     return max_bound * np.tanh(score / max_bound)
 
 
+def score_residual(residual: np.ndarray) -> pd.DataFrame:
+    """Turn a residual series into z-scores, zones, breadth and conviction."""
+    out: dict = {}
+    lookbacks = [lb for lb in LOOKBACK_WINDOWS if len(residual) >= lb]
+    for lb in lookbacks:
+        z, _, _ = compute_conformal_zscores(residual, window=lb, min_periods=max(lb // 2, 5))
+        out[f"Z_{lb}"] = z
+        out[f"Zone_{lb}"] = _classify_zones(z)
+        out[f"Buy_{lb}"], out[f"Sell_{lb}"] = _detect_crossover_signals(z)
+
+    z_all = np.vstack([out[f"Z_{lb}"] for lb in lookbacks])
+    share = 100 / len(lookbacks)
+    with np.errstate(invalid="ignore"):  # NaN compares False: no history, no vote
+        out["OversoldBreadth"] = (z_all <= -Z_THRESHOLD).sum(axis=0) * share
+        out["OverboughtBreadth"] = (z_all > Z_THRESHOLD).sum(axis=0) * share
+        out["ExtremeOversold"] = (z_all <= -Z_EXTREME).sum(axis=0) * share
+        out["ExtremeOverbought"] = (z_all > Z_EXTREME).sum(axis=0) * share
+    out["BuySignalBreadth"] = np.sum([out[f"Buy_{lb}"] for lb in lookbacks], axis=0)
+    out["SellSignalBreadth"] = np.sum([out[f"Sell_{lb}"] for lb in lookbacks], axis=0)
+
+    seen = np.isfinite(z_all).sum(axis=0)
+    out["AvgZ"] = np.nansum(z_all, axis=0) / np.maximum(seen, 1)
+
+    # Breadth already counts extremes once, so 0.5 more weights them 1.5x.
+    out["ConvictionRaw"] = (
+        out["OverboughtBreadth"] - out["OversoldBreadth"]
+        + 0.5 * (out["ExtremeOverbought"] - out["ExtremeOversold"])
+    )
+
+    filtered, _gains, variances = drift_diffusion_filter(out["ConvictionRaw"])
+    half_width = 1.96 * np.sqrt(np.maximum(variances, 0))
+    out["ConvictionScore"] = filtered
+    out["ConvictionBounded"] = _apply_conviction_bounds(filtered)
+    out["ConvictionUpper"] = _apply_conviction_bounds(filtered + half_width)
+    out["ConvictionLower"] = _apply_conviction_bounds(filtered - half_width)
+    out["Regime"] = [classify_conviction(s)[2] for s in out["ConvictionBounded"]]
+    return pd.DataFrame(out)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # FAIR VALUE BREADTH ENGINE
 # ══════════════════════════════════════════════════════════════════════════════
@@ -873,32 +838,24 @@ class FairValueEngine:
     """Walk-forward fair value engine with multi-lookback breadth analytics.
 
     Pipeline:
-        1. Expanding-window ensemble regression (Ridge + Huber + OLS)
-        2. Multi-lookback conformal z-score computation and zone classification
-        3. Breadth aggregation and raw conviction scoring
-        4. Drift-Diffusion filtering of conviction with mean-reverting variance
-        5. OU estimation with Andrews MU correction for half-life and projection
-        6. Hurst exponent via DFA for mean-reversion validation
-        7. Swing-based divergence detection
-        8. Forward change analysis with significance testing
-        9. Structural break detection for regime-aware resetting
+        1. Rolling-window ensemble regression (Ridge, Huber, ElasticNet, PCA+WLS)
+        2. Residual scored against five lookbacks: z-scores, zones, breadth
+        3. Breadth smoothed into bounded conviction by a leaky integrator
+        4. OU half-life and projection, ADF/KPSS, DFA Hurst
+        5. Swing-based divergence detection
+        6. Track record against forward returns, next to a model-free yardstick
     """
 
     def __init__(self) -> None:
         self.ts_data: pd.DataFrame = pd.DataFrame()
-        self.lookback_data: dict = {}
         self.model_stats: dict = {}
         self.ou_params: dict = {}
         self.ou_projection: np.ndarray = np.array([])
         self.ou_projection_upper: np.ndarray = np.array([])
         self.ou_projection_lower: np.ndarray = np.array([])
-        self.pivots: dict = {}
-        self.residual_stats: dict = {}
         self.hurst: float = 0.5
         self.latest_feature_impacts: dict = {}
         self.feature_impact_history: list[dict] = []
-        self.theta_history: list[float] = []
-        self.break_dates: list[int] = []
         self.benchmark: np.ndarray | None = None
 
     # ── Public API ────────────────────────────────────────────────────────
@@ -911,159 +868,93 @@ class FairValueEngine:
         progress_callback=None,
         benchmark: np.ndarray | None = None,
     ) -> FairValueEngine:
-        """Run the full walk-forward pipeline.
+        """Run the full walk-forward pipeline. Deterministic: same input, same output.
 
         Args:
-            benchmark: Optional price level series aligned with `y` (e.g. the index
-                close). When given, signals are validated against forward RETURNS
-                on this series and measured against buy-and-hold over the same
-                sample, instead of against forward change in the target.
+            X: Predictors. NaN means "not available yet"; a predictor joins the
+                model once it has a full training window of history.
+            progress_callback: Called as ``callback(fraction, text)`` with a
+                non-decreasing fraction ending at 1.0.
+            benchmark: Optional price level aligned with `y` (e.g. the index close).
+                When given, signals are scored against forward RETURNS on it instead
+                of against forward change in the target.
         """
         start_time = time.time()
+        report = progress_callback or (lambda fraction, text: None)
 
+        X = np.asarray(X, dtype=np.float64)
         self.feature_names = feature_names or [f"X{i}" for i in range(X.shape[1])]
         self.n_samples = len(y)
-        self.y = y.copy()
+        self.y = np.asarray(y, dtype=np.float64).copy()
         self.benchmark = None if benchmark is None else np.asarray(benchmark, dtype=float).copy()
 
-        # Start curated logging
         logger.start(f"AARAMBH v{VERSION} — Fair Value Breadth Engine")
         logger.checkpoint("Initialization", f"{self.n_samples} observations, {len(self.feature_names)} features")
 
-        # Detect structural breaks before walk-forward
-        if progress_callback:
-            progress_callback(0.05, "Detecting structural breaks...")
-        logger.checkpoint("Structural Break Detection", "not implemented \u2014 skipping")
-        self.break_dates = detect_structural_breaks(y)
-        if self.break_dates:
-            logger.checkpoint("Breaks Found", f"{len(self.break_dates)} breaks at indices {self.break_dates}")
-        else:
-            logger.checkpoint("Breaks Found", "None detected (continuous regime)")
+        self._walk_forward_regression(X, self.y, report)
+        self.residuals = self.y - self.predictions
+        logger.checkpoint("Walk-Forward Regression", f"rolling window of up to {MAX_TRAIN_SIZE} rows")
 
-        # Walk-forward regression
-        logger.checkpoint("Walk-Forward Regression", "Expanding window ensemble (Ridge + Huber + ElasticNet + WLS)")
-        self._walk_forward_regression(X, y, progress_callback)
-
-        # Multi-lookback signals
-        if progress_callback:
-            progress_callback(1.0, "Computing multi-lookback signals...")
-        logger.checkpoint("Multi-Lookback Signals", f"Lookbacks: {LOOKBACK_WINDOWS}")
-
-        self.residuals = y - self.predictions
-
-        # Compute all downstream analytics
-        logger.checkpoint("Model Statistics", "OOS R², RMSE, MAE, R² vs Random Walk")
+        report(0.96, "Computing signals...")
         self._compute_model_stats()
-        
-        logger.checkpoint("Breadth Metrics", "Oversold/Overbought breadth aggregation")
-        self._compute_multi_lookback_signals()
-        self._compute_breadth_metrics()
-        
-        logger.checkpoint("DDM Conviction", "Drift-Diffusion filter with mean-reverting variance")
-        self._compute_ddm_conviction()
-        
-        logger.checkpoint("Pivot Detection", "Swing-based extremum detection")
+        self._compute_signals()
         self._find_pivots()
-        
-        logger.checkpoint("Divergence Detection", "Bullish/Bearish divergence identification")
         self._compute_divergences()
-        
-        logger.checkpoint("Forward Changes", "5D/10D/20D winsorized forward change in target")
         self._compute_forward_changes()
-        
-        logger.checkpoint("OU Diagnostics", "Andrews MU half-life, ADF/KPSS stationarity tests")
+        logger.checkpoint("Signals", f"lookbacks {LOOKBACK_WINDOWS}")
+
+        report(0.98, "Running diagnostics...")
         self._compute_ou_diagnostics()
-        
-        logger.checkpoint("Hurst Exponent", "DFA with stationarity guard (ADF pre-check)")
-        self._compute_hurst()
+        self.hurst = hurst_dfa(self.residuals)
+        logger.checkpoint("Diagnostics", "OU half-life, ADF/KPSS, DFA Hurst")
 
-        # Completion summary
-        elapsed = time.time() - start_time
-        logger.complete(f"Engine ready | OOS R²: {self.model_stats.get('r2_oos', 0):.3f} | Half-life: {self.ou_params.get('half_life', 0):.0f}d | Hurst: {self.hurst:.2f}")
-
-        if progress_callback:
-            progress_callback(1.0, "Done.")
-
+        logger.complete(
+            f"Engine ready | OOS R²: {self.model_stats['r2_oos']:.3f} | "
+            f"Half-life: {self.ou_params['half_life']:.1f}d | Hurst: {self.hurst:.2f} | "
+            f"{time.time() - start_time:.1f}s"
+        )
+        report(1.0, "Done.")
         return self
 
     def get_current_signal(self) -> dict:
         """Derive the current composite signal from the latest observation."""
-        if self.ts_data.empty:
-            return {
-                "signal": "HOLD", "strength": "NEUTRAL", "confidence": "N/A",
-                "conviction_score": 0, "conviction_upper": 0, "conviction_lower": 0,
-                "regime": "NEUTRAL", "oversold_breadth": 0, "overbought_breadth": 0,
-                "residual": 0, "fair_value": 0, "actual": 0, "avg_z": 0,
-                "model_spread": 0, "has_bullish_div": False, "has_bearish_div": False,
-                "ou_half_life": 0, "adf_pvalue": 1.0, "kpss_pvalue": 0.0, "hurst": 0.5,
-                "theta_stable": True, "break_detected": False,
-            }
-        
-        current = self.ts_data.iloc[-1]
-        conviction_bounded = current["ConvictionBounded"]
+        ts = self.ts_data
+        current = ts.iloc[-1]
+        conviction = float(current["ConvictionBounded"])
+        signal, strength, regime = classify_conviction(conviction)
 
-        if conviction_bounded < -CONVICTION_STRONG:
-            signal, strength = "BUY", "STRONG"
-        elif conviction_bounded < -CONVICTION_MODERATE:
-            signal, strength = "BUY", "MODERATE"
-        elif conviction_bounded < -CONVICTION_WEAK:
-            signal, strength = "BUY", "WEAK"
-        elif conviction_bounded > CONVICTION_STRONG:
-            signal, strength = "SELL", "STRONG"
-        elif conviction_bounded > CONVICTION_MODERATE:
-            signal, strength = "SELL", "MODERATE"
-        elif conviction_bounded > CONVICTION_WEAK:
-            signal, strength = "SELL", "WEAK"
+        # "Agreement" is how many lookbacks currently back the call. It is not a
+        # probability that the call is right.
+        if signal == "HOLD":
+            agreement = "HIGH" if abs(conviction) < 10 else "MEDIUM"
         else:
-            signal, strength = "HOLD", "NEUTRAL"
+            breadth = current["OversoldBreadth" if signal == "BUY" else "OverboughtBreadth"]
+            agreement = "HIGH" if breadth >= 80 else "MEDIUM" if breadth >= 60 else "LOW"
 
-        oversold_breadth = current["OversoldBreadth"]
-        overbought_breadth = current["OverboughtBreadth"]
-
-        # Confidence based on breadth conviction and conviction score magnitude
-        if signal == "BUY":
-            confidence = "HIGH" if oversold_breadth >= 80 else "MEDIUM" if oversold_breadth >= 60 else "LOW"
-        elif signal == "SELL":
-            confidence = "HIGH" if overbought_breadth >= 80 else "MEDIUM" if overbought_breadth >= 60 else "LOW"
-        else:
-            # For HOLD signals, confidence based on how neutral the conviction is
-            conviction_abs = abs(conviction_bounded)
-            if conviction_abs < 10:
-                confidence = "HIGH"  # Very neutral, strong HOLD
-            elif conviction_abs < 20:
-                confidence = "MEDIUM"  # Moderately neutral
-            else:
-                confidence = "LOW"  # Weak HOLD, near threshold
-
-        # Check theta stability
-        theta_stable = True
-        if len(self.theta_history) >= 10:
-            theta_cv = np.std(self.theta_history[-10:]) / max(np.mean(self.theta_history[-10:]), 1e-6)
-            theta_stable = theta_cv < 0.5
-
+        recent = ts.tail(DIVERGENCE_RECENT_ROWS)
         return {
             "signal": signal,
             "strength": strength,
-            "confidence": confidence,
-            "conviction_score": conviction_bounded,
+            "agreement": agreement,
+            "conviction_score": conviction,
             "conviction_upper": current["ConvictionUpper"],
             "conviction_lower": current["ConvictionLower"],
-            "regime": current["Regime"],
-            "oversold_breadth": oversold_breadth,
-            "overbought_breadth": overbought_breadth,
+            "regime": regime,
+            "oversold_breadth": current["OversoldBreadth"],
+            "overbought_breadth": current["OverboughtBreadth"],
             "residual": current["Residual"],
             "fair_value": current["FairValue"],
             "actual": current["Actual"],
             "avg_z": current["AvgZ"],
             "model_spread": current["ModelSpread"],
-            "has_bullish_div": current["BullishDiv"],
-            "has_bearish_div": current["BearishDiv"],
-            "ou_half_life": self.ou_params.get("half_life", 0),
-            "adf_pvalue": self.ou_params.get("adf_pvalue", 1.0),
-            "kpss_pvalue": self.ou_params.get("kpss_pvalue", 0.0),
+            "has_bullish_div": bool(recent["BullishDiv"].any()),
+            "has_bearish_div": bool(recent["BearishDiv"].any()),
+            "ou_half_life": self.ou_params["half_life"],
+            "ou_half_life_full": self.ou_params["half_life_full"],
+            "adf_pvalue": self.ou_params["adf_pvalue"],
+            "kpss_pvalue": self.ou_params["kpss_pvalue"],
             "hurst": self.hurst,
-            "theta_stable": theta_stable,
-            "break_detected": len(self.break_dates) > 0,
+            "theta_stable": self.ou_params["theta_stable"],
         }
 
     def get_model_stats(self) -> dict:
@@ -1088,66 +979,41 @@ class FairValueEngine:
         }
 
     def get_signal_performance(self) -> dict:
-        """Signal performance, measured against buy-and-hold where possible.
+        """Track record of the live BUY/SELL rule at each forward horizon.
 
-        With a benchmark supplied, every figure is a benchmark RETURN and the
-        reported t-statistic tests EXCESS return over buy-and-hold on exactly the
-        same eligible sample. A signal that fires in a market with upward drift
-        earns a positive raw return for free; only the excess is evidence.
+        With a benchmark, figures are benchmark returns; without one they are forward
+        changes in the target, a weaker claim, and ``basis`` says which. SELL excess is
+        signed so that positive means the signal was right. ``p_adjusted`` is
+        Holm-adjusted across all horizons and both sides.
 
-        Without a benchmark it falls back to forward change in the target, which
-        is a weaker claim -- `basis` says which was used so the UI cannot present
-        one as the other.
+        ``simple`` is the BUY record of a rule with no model in it: the target against
+        its own trailing average, scored through the same pipeline. If the model cannot
+        beat that, its complexity is not earning anything.
         """
         ts = self.ts_data
-        results: dict = {}
-
-        burn_in = max(MIN_TRAIN_SIZE + 50, MIN_DATA_POINTS)
-        use_returns = f"FwdRet_{5}" in ts.columns
-        basis = "benchmark return" if use_returns else "target change"
+        use_returns = f"FwdRet_{FORWARD_HORIZONS[0]}" in ts.columns
         prefix = "FwdRet_" if use_returns else "FwdChg_"
+        burn_in = min(PERFORMANCE_BURN_IN, len(ts))
 
-        score_all = ts["ConvictionScore"].to_numpy()
+        scores = ts["ConvictionBounded"].to_numpy()[burn_in:]
+        simple = ts["SimpleRuleConviction"].to_numpy()[burn_in:]
 
-        for period in (5, 10, 20):
-            fwd_all = ts[f"{prefix}{period}"].to_numpy()
-
-            idx = np.arange(burn_in, max(len(ts) - period, burn_in))
-            if len(idx):
-                idx = idx[np.isfinite(fwd_all[idx]) & np.isfinite(score_all[idx])]
-
-            # Buy-and-hold over the identical eligible sample
-            bench_avg = float(np.mean(fwd_all[idx])) if len(idx) else 0.0
-
-            buy_idx = idx[score_all[idx] < -CONVICTION_MODERATE] if len(idx) else idx
-            sell_idx = idx[score_all[idx] > CONVICTION_MODERATE] if len(idx) else idx
-
-            buy_raw = fwd_all[buy_idx]
-            sell_raw = fwd_all[sell_idx]
-
-            # A SELL is a claim the benchmark underperforms, so its excess is negated
-            buy_stats = _compute_significance(list(buy_raw - bench_avg), overlap=period)
-            sell_stats = _compute_significance(list(-(sell_raw - bench_avg)), overlap=period)
-
+        results: dict = {}
+        for period in FORWARD_HORIZONS:
+            fwd = ts[f"{prefix}{period}"].to_numpy()[burn_in:]
+            sell = signal_edge(fwd, scores > CONVICTION_WEAK, period)
+            sell["excess"] = -sell["excess"]
             results[period] = {
-                "basis": basis,
-                "bench_avg": bench_avg,
-                "buy_avg": float(np.mean(buy_raw)) if len(buy_raw) else 0.0,
-                "buy_excess": buy_stats["mean"],
-                "buy_hit": float(np.mean(buy_raw > 0)) if len(buy_raw) else 0.0,
-                "buy_beat_bench": float(np.mean(buy_raw > bench_avg)) if len(buy_raw) else 0.0,
-                "buy_count": int(len(buy_raw)),
-                "buy_t_stat": buy_stats["t_stat"],
-                "buy_p_value": buy_stats["p_value"],
-                "sell_avg": float(np.mean(sell_raw)) if len(sell_raw) else 0.0,
-                "sell_excess": sell_stats["mean"],
-                "sell_hit": float(np.mean(sell_raw < 0)) if len(sell_raw) else 0.0,
-                "sell_beat_bench": float(np.mean(sell_raw < bench_avg)) if len(sell_raw) else 0.0,
-                "sell_count": int(len(sell_raw)),
-                "sell_t_stat": sell_stats["t_stat"],
-                "sell_p_value": sell_stats["p_value"],
+                "basis": "benchmark return" if use_returns else "target change",
+                "bench_avg": float(np.nanmean(fwd)) if np.isfinite(fwd).any() else 0.0,
+                "buy": signal_edge(fwd, scores < -CONVICTION_WEAK, period),
+                "sell": sell,
+                "simple": signal_edge(fwd, simple < -CONVICTION_WEAK, period),
             }
 
+        sides = [results[h][side] for h in FORWARD_HORIZONS for side in ("buy", "sell")]
+        for side, adjusted in zip(sides, holm_adjust([s["p_value"] for s in sides]), strict=True):
+            side["p_adjusted"] = adjusted
         return results
 
     def get_feature_impact_history(self) -> pd.DataFrame:
@@ -1158,455 +1024,175 @@ class FairValueEngine:
 
     # ── Private: Walk-Forward Regression ──────────────────────────────────
 
-    def _walk_forward_regression(
-        self, X: np.ndarray, y: np.ndarray, progress_callback,
-    ) -> None:
-        """Expanding-window ensemble regression with periodic refitting.
+    def _walk_forward_regression(self, X: np.ndarray, y: np.ndarray, report) -> None:
+        """Rolling-window ensemble, refit every REFIT_INTERVAL rows.
 
-        Sequential implementation for deterministic, reproducible results.
+        Each block of rows is predicted by models trained only on earlier rows. The
+        refit schedule is fixed rather than derived from the sample length, so adding
+        a new day never changes past fair values.
         """
         n = self.n_samples
         self.predictions = np.full(n, np.nan)
-        self.model_spread = np.zeros(n)
+        self.model_spread = np.full(n, np.nan)
+        self.feature_impact_history = []
+        member_preds = np.full((n, len(ENSEMBLE_MEMBERS)), np.nan)
 
-        # Pre-fill initial minimum train size
-        for t in range(MIN_TRAIN_SIZE):
-            self.predictions[t] = float(np.mean(y[:t])) if t > 0 else float(y[0])
-            self.model_spread[t] = 0.0
+        ages = np.arange(MAX_TRAIN_SIZE - 1, -1, -1)
+        decay = np.exp(-np.log(2) / DECAY_HALF_LIFE * ages)
 
-        # Precompute global exponential decay weights
-        decay_rate = np.log(2) / 252.0
-        global_weights = np.exp(-decay_rate * np.arange(MAX_TRAIN_SIZE - 1, -1, -1))
+        starts = range(MIN_TRAIN_SIZE, n, REFIT_INTERVAL)
+        for i, start in enumerate(starts):
+            end = min(start + REFIT_INTERVAL, n)
+            lo = max(0, start - MAX_TRAIN_SIZE)
 
-        # Dynamic refit interval
-        dynamic_refit = int(np.clip(n // 200, 2, 5))
+            # A series that starts late joins once it covers enough of the window,
+            # and the window is then trimmed to the rows where all are present.
+            history = np.isfinite(X[lo:start]).sum(axis=0)
+            needed = max(MIN_TRAIN_SIZE, (start - lo) // 2)
+            usable = (history >= needed) & np.isfinite(X[start:end]).all(axis=0)
+            if usable.any():
+                lo = start - int(history[usable].min())
+            X_train, y_train = X[lo:start], y[lo:start]
+            usable[usable] = X_train[:, usable].std(axis=0) > 1e-8
+            if usable.any():
+                centre = X_train[:, usable].mean(axis=0)
+                scale = X_train[:, usable].std(axis=0)
+                coefs, intercepts = self._fit_ensemble(
+                    (X_train[:, usable] - centre) / scale, y_train, decay[-len(y_train):]
+                )
+                member_preds[start:end] = (X[start:end, usable] - centre) / scale @ coefs.T + intercepts
+                weights = self._ensemble_weights(member_preds, y, start)
+                weights = np.where(np.isfinite(intercepts), weights, 0.0)
 
-        last_models: dict = {"ridge": None, "huber": None, "ols": None, "elasticnet": None, "pca_wls": None}
-        valid_cols = np.ones(X.shape[1], dtype=bool)
-        chunk_results = {}
-        total_chunks = (n - MIN_TRAIN_SIZE) // dynamic_refit + 1
+                if weights.sum() > 0:
+                    weights /= weights.sum()
+                    live = weights > 0
+                    block = member_preds[start:end][:, live]
+                    self.predictions[start:end] = block @ weights[live]
+                    self.model_spread[start:end] = block.std(axis=1)
+                    self._record_feature_impacts(start, usable, weights[live] @ coefs[live])
 
-        logger.checkpoint("Walk-Forward Progress", f"Processing {total_chunks} chunks ({dynamic_refit} samples each)")
+            # A block no model could fit falls back to the training mean.
+            missing = np.arange(start, end)[~np.isfinite(self.predictions[start:end])]
+            self.predictions[missing] = y_train.mean()
+            self.model_spread[missing] = 0.0
 
-        # Sequential execution (deterministic, no threading warnings)
-        for i, t_start in enumerate(range(MIN_TRAIN_SIZE, n, dynamic_refit)):
-            t_end = min(t_start + dynamic_refit, n)
-            try:
-                result = self._process_wf_chunk(t_start, t_end, X, y, global_weights)
-                t_start_res, t_end_res, preds, spreads, models, v_cols = result
+            if i % 20 == 0:
+                report(0.95 * (end / n), f"Walking forward... ({end}/{n} rows)")
 
-                self.predictions[t_start_res:t_end_res] = preds
-                self.model_spread[t_start_res:t_end_res] = spreads
-                chunk_results[(t_start_res, t_end_res)] = (models, v_cols)
+    @staticmethod
+    def _ensemble_weights(member_preds: np.ndarray, y: np.ndarray, start: int) -> np.ndarray:
+        """Inverse-MAE weights from each member's own past out-of-sample errors.
 
-                # Log progress every 10 chunks
-                if (i + 1) % 10 == 0 or (i + 1) == total_chunks:
-                    logging.info(f"    → Chunk {i+1}/{total_chunks}: Samples {t_start}→{t_end} processed")
-
-                if progress_callback and (i + 1) % max(1, total_chunks // 20) == 0:
-                    progress_callback(
-                        (i + 1) / total_chunks,
-                        f"Walking forward... ({t_end}/{n} samples)"
-                    )
-            except Exception as e:
-                logger.warning(f"Chunk [{t_start}:{t_end}]", str(e))
-
-        # Extract features from last chunk
-        if chunk_results:
-            last_chunk_key = max(chunk_results.keys(), key=lambda k: k[1])
-            last_models, valid_cols = chunk_results[last_chunk_key]
-
-        self._compute_feature_impacts(last_models, valid_cols, n)
-
-    def _process_wf_chunk(
-        self,
-        t_start: int,
-        t_end: int,
-        X: np.ndarray,
-        y: np.ndarray,
-        global_weights: np.ndarray,
-    ) -> tuple[int, int, np.ndarray, np.ndarray, dict, np.ndarray]:
-        """Process a single walk-forward block (fit at start, predict up to end)."""
-        valid_breaks = [b for b in self.break_dates if b < t_start]
-        last_break = valid_breaks[-1] if valid_breaks else 0
-        
-        # Reset window if a break happened, preserving at least MIN_TRAIN_SIZE memory if possible
-        max_lookback = max(0, t_start - MAX_TRAIN_SIZE)
-        
-        if last_break > max_lookback:
-            start_idx = last_break
-            if t_start - start_idx < MIN_TRAIN_SIZE:
-                # Fallback to a minimum window overriding the break temporarily to establish initial variance
-                start_idx = max(0, t_start - MIN_TRAIN_SIZE)
-        else:
-            start_idx = max_lookback
-
-        models, scaler, valid_cols = self._fit_ensemble(
-            X[start_idx:t_start], y[start_idx:t_start], t_start, global_weights
-        )
-
-        X_chunk = X[t_start:t_end]
-        if len(X_chunk) == 0:
-            return t_start, t_end, np.array([]), np.array([]), models, valid_cols
-
-        # Evaluate out-of-sample models on validation split dynamically for inverse-MAE weights
-        val_size = min(30, max(5, int((t_start - start_idx) * 0.2)))
-        X_val = X[t_start - val_size : t_start] if t_start > val_size else None
-        y_val = y[t_start - val_size : t_start] if t_start > val_size else None
-
-        preds_matrix, weights = self._predict_ensemble(
-            X_chunk, models, scaler, valid_cols, t_start, X_val, y_val
-        )
-
-        if preds_matrix:
-            preds_stacked = np.vstack(preds_matrix)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=RuntimeWarning)
-                # Weighted average using normalized inverse-MAE from trailing validation window
-                if len(preds_matrix) > 1 and len(weights) == len(preds_matrix) and sum(weights) > 0:
-                    w = np.array(weights) / sum(weights)
-                    preds = np.average(preds_stacked, axis=0, weights=w)
-                else:
-                    preds = np.nanmean(preds_stacked, axis=0)
-                spreads = np.maximum(np.nanstd(preds_stacked, axis=0), 1e-6) if len(preds_matrix) > 1 else np.full(len(preds), 1e-6)
-
-                nans = np.isnan(preds)
-                if np.any(nans):
-                    preds[nans] = float(np.mean(y[start_idx:t_start]))
-                    spreads[nans] = 1e-6
-        else:
-            fallback = float(np.mean(y[start_idx:t_start]))
-            preds = np.full(t_end - t_start, fallback)
-            spreads = np.full(t_end - t_start, 1e-6)
-
-        return t_start, t_end, preds, spreads, models, valid_cols
+        Scoring members on rows they were trained on would reward overfitting. Weights
+        are equal until WEIGHT_MIN_ROWS out-of-sample errors exist, and every member
+        keeps at least WEIGHT_FLOOR.
+        """
+        lo = max(MIN_TRAIN_SIZE, start - WEIGHT_WINDOW)
+        errors = np.abs(member_preds[lo:start] - y[lo:start, None])
+        errors = errors[np.isfinite(errors).all(axis=1)]
+        k = member_preds.shape[1]
+        if len(errors) < WEIGHT_MIN_ROWS:
+            return np.full(k, 1.0 / k)
+        inverse = 1.0 / np.maximum(errors.mean(axis=0), 1e-6)
+        return WEIGHT_FLOOR + (1 - k * WEIGHT_FLOOR) * inverse / inverse.sum()
 
     @staticmethod
     def _fit_ensemble(
-        X_train: np.ndarray, y_train: np.ndarray, t: int, global_weights: np.ndarray,
-    ) -> tuple[dict, StandardScaler | None, np.ndarray]:
-        """Fit Ridge + Huber + WLS ensemble on training data with exponential decay weighting."""
-        models: dict = {"ridge": None, "huber": None, "ols": None, "elasticnet": None, "pca_wls": None}
-        scaler = None
+        Z: np.ndarray, y: np.ndarray, weights: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Fit every ensemble member on standardised predictors.
 
-        valid_cols = np.std(X_train, axis=0) > 1e-8
-        if not np.any(valid_cols):
-            valid_cols = np.ones(X_train.shape[1], dtype=bool)
+        All members are linear, so each reduces to a coefficient row and an intercept.
+        A member that fails to fit gets a NaN intercept and is given zero weight.
 
-        X_train_clean = X_train[:, valid_cols]
-        n_samples = len(y_train)
-        weights = global_weights[-n_samples:]
+        Returns:
+            (coefficients [member × predictor], intercepts [member]).
+        """
+        def ridge():
+            m = RidgeCV(alphas=list(RIDGE_ALPHAS)).fit(Z, y, sample_weight=weights)
+            return m.coef_, m.intercept_
 
-        if _HAS_SKLEARN:
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X_train_clean)
+        def huber():
+            m = HuberRegressor(epsilon=HUBER_EPSILON, max_iter=HUBER_MAX_ITER, tol=1e-3)
+            m.fit(Z, y, sample_weight=weights)
+            return m.coef_, m.intercept_
 
+        def elasticnet():
+            # Cyclic coordinate descent: "random" selection made results differ per run.
+            m = ElasticNetCV(l1_ratio=[0.5, 0.9, 1.0], n_alphas=10, cv=2,
+                             max_iter=2000, tol=1e-2, selection="cyclic")
+            m.fit(Z, y, sample_weight=weights)
+            return m.coef_, m.intercept_
+
+        def pca_wls():
+            pca = PCA(n_components=0.95, svd_solver="full")
+            scores = pca.fit_transform(Z)
+            m = LinearRegression().fit(scores, y, sample_weight=weights)
+            coef = m.coef_ @ pca.components_
+            return coef, m.intercept_ - coef @ pca.mean_
+
+        fitters = {"ridge": ridge, "huber": huber, "elasticnet": elasticnet, "pca_wls": pca_wls}
+        coefs = np.zeros((len(ENSEMBLE_MEMBERS), Z.shape[1]))
+        intercepts = np.full(len(ENSEMBLE_MEMBERS), np.nan)
+
+        for row, name in enumerate(ENSEMBLE_MEMBERS):
             try:
-                ridge = RidgeCV(alphas=list(RIDGE_ALPHAS), cv=None)
-                ridge.fit(X_scaled, y_train, sample_weight=weights)
-                models["ridge"] = ridge
-            except Exception as e:
-                logging.warning("Ridge fit failed at t=%d: %s", t, e)
-
-            try:
-                huber = HuberRegressor(epsilon=HUBER_EPSILON, max_iter=HUBER_MAX_ITER, tol=1e-3)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    huber.fit(X_scaled, y_train, sample_weight=weights)
-                models["huber"] = huber
-            except Exception as e:
-                logging.warning("Huber fit failed at t=%d: %s", t, e)
+                    coef, intercept = fitters[name]()
+                if np.isfinite(coef).all() and np.isfinite(intercept):
+                    coefs[row], intercepts[row] = coef, intercept
+            except (ValueError, np.linalg.LinAlgError) as e:
+                logger.warning(f"{name} fit failed", str(e))
+        return coefs, intercepts
 
-            try:
-                enet = ElasticNetCV(
-                    l1_ratio=[0.5, 0.9, 1.0],
-                    n_alphas=10,
-                    cv=2,
-                    max_iter=2000,
-                    tol=1e-2,
-                    selection="random",
-                    n_jobs=1
-                )
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    enet.fit(X_scaled, y_train, sample_weight=weights)
-                models["elasticnet"] = enet
-            except Exception as e:
-                logging.warning("ElasticNet fit failed at t=%d: %s", t, e)
 
-            try:
-                pca = PCA(n_components=0.95, svd_solver="full")
-                X_pca = pca.fit_transform(X_scaled)
-                models["pca_wls"] = pca
-
-                ols = LinearRegression()
-                ols.fit(X_pca, y_train, sample_weight=weights)
-                models["ols"] = ols
-            except Exception as e:
-                logging.warning("PCA/OLS fit failed at t=%d: %s", t, e)
-
-        return models, scaler, valid_cols
-
-    def _predict_ensemble(
-        self,
-        X_pred: np.ndarray,
-        models: dict,
-        scaler: StandardScaler | None,
-        valid_cols: np.ndarray,
-        t_start: int,
-        X_val: np.ndarray | None = None,
-        y_val: np.ndarray | None = None,
-    ) -> tuple[list[np.ndarray], list[float]]:
-        """Collect vectorized predictions and compute inverse-MAE weights."""
-        preds_list: list[np.ndarray] = []
-        weights: list[float] = []
-
-        def _add_safe_pred(arr_pred: np.ndarray, model_func) -> None:
-            arr_clean = np.where(np.isfinite(arr_pred) & (np.abs(arr_pred) < 1e10), arr_pred, np.nan)
-            if not np.all(np.isnan(arr_clean)):
-                preds_list.append(arr_clean)
-                
-                # Inverse-MAE Weighting with 5% floor
-                if X_val is not None and len(X_val) > 0 and scaler is not None:
-                    try:
-                        val_scaled = scaler.transform(X_val[:, valid_cols])
-                        val_pred = model_func(val_scaled)
-                        mae = mean_absolute_error(y_val, val_pred)
-                        weights.append(max(1.0 / max(mae, 1e-6), 0.05))
-                    except Exception:
-                        weights.append(0.05)
-                else:
-                    weights.append(1.0)
-
-        X_pred_clean = X_pred[:, valid_cols]
-
-        if _HAS_SKLEARN and scaler is not None:
-            try:
-                X_scaled = scaler.transform(X_pred_clean)
-                if models["ridge"] is not None:
-                    try:
-                        _add_safe_pred(models["ridge"].predict(X_scaled), models["ridge"].predict)
-                    except Exception as e:
-                        logging.warning("Ridge predict failed at t=%d: %s", t_start, e)
-                if models["huber"] is not None:
-                    try:
-                        _add_safe_pred(models["huber"].predict(X_scaled), models["huber"].predict)
-                    except Exception as e:
-                        logging.warning("Huber predict failed at t=%d: %s", t_start, e)
-                if models.get("elasticnet") is not None:
-                    try:
-                        _add_safe_pred(models["elasticnet"].predict(X_scaled), models["elasticnet"].predict)
-                    except Exception as e:
-                        logging.warning("ElasticNet predict failed at t=%d: %s", t_start, e)
-                if models.get("ols") is not None and models.get("pca_wls") is not None:
-                    try:
-                        X_pca_pred = models["pca_wls"].transform(X_scaled)
-                        def pca_wls_predict(X_input):
-                            return models["ols"].predict(models["pca_wls"].transform(X_input))
-                        _add_safe_pred(models["ols"].predict(X_pca_pred), pca_wls_predict)
-                    except Exception as e:
-                        logging.warning("OLS predict failed at t=%d: %s", t_start, e)
-            except Exception as e:
-                logging.warning("Prediction cascade failed at t=%d: %s", t_start, e)
-
-        return preds_list, weights
-
-    def _compute_feature_impacts(self, models: dict, valid_cols: np.ndarray, t_index: int) -> None:
-        """Map PCA+WLS coefficients back to original features."""
-        features = np.array(self.feature_names)[valid_cols]
-        wls = models.get("ols")
-        pca = models.get("pca_wls")
-
-        if wls is not None and pca is not None:
-            try:
-                wls_weights = wls.coef_
-                feature_weights = np.dot(wls_weights, pca.components_)
-
-                abs_weights = np.abs(feature_weights)
-                total_impact = np.sum(abs_weights)
-                if total_impact > 1e-10:
-                    pct_impacts = (abs_weights / total_impact) * 100
-                    impacts = {f: float(imp) for f, imp in zip(features, pct_impacts)}
-                    self.latest_feature_impacts = dict(sorted(impacts.items(), key=lambda x: x[1], reverse=True))
-                    
-                    # Store in history
-                    self.feature_impact_history.append({
-                        "index": t_index,
-                        **impacts,
-                    })
-                    return
-            except Exception as e:
-                logging.warning("Failed to compute feature impacts: %s", e)
-
-        self.latest_feature_impacts = {}
+    def _record_feature_impacts(self, row: int, usable: np.ndarray, coefs: np.ndarray) -> None:
+        """Store each predictor's share of the ensemble's standardised coefficients."""
+        magnitude = np.abs(coefs)
+        if magnitude.sum() < 1e-12:
+            return
+        names = np.asarray(self.feature_names)[usable]
+        impacts = {str(k): float(v) for k, v in zip(names, magnitude / magnitude.sum() * 100, strict=True)}
+        self.latest_feature_impacts = dict(sorted(impacts.items(), key=lambda kv: -kv[1]))
+        self.feature_impact_history.append({"index": row, **impacts})
 
     # ── Private: Analytics Pipeline ───────────────────────────────────────
 
     def _compute_model_stats(self) -> None:
-        """OOS model fit statistics (only walk-forward portion)."""
-        oos_mask = np.arange(self.n_samples) >= MIN_TRAIN_SIZE
-        y_oos = self.y[oos_mask]
-        pred_oos = self.predictions[oos_mask]
-
-        valid = np.isfinite(pred_oos)
-        y_v, p_v = y_oos[valid], pred_oos[valid]
-
-        if len(y_v) > 2 and _HAS_SKLEARN:
-            r2 = r2_score(y_v, p_v)
-            rmse = float(np.sqrt(mean_squared_error(y_v, p_v)))
-            mae = float(mean_absolute_error(y_v, p_v))
-        else:
-            ss_res = float(np.sum((y_v - p_v) ** 2))
-            ss_tot = float(np.sum((y_v - np.mean(y_v)) ** 2))
-            r2 = 1 - ss_res / max(ss_tot, 1e-10)
-            rmse = float(np.sqrt(np.mean((y_v - p_v) ** 2)))
-            mae = float(np.mean(np.abs(y_v - p_v)))
-
-        # R² vs random walk (Welch & Goyal, 2008)
-        if len(y_v) > 2:
-            rw_forecast = np.empty_like(y_v)
-            rw_forecast[0] = y_v[0]
-            rw_forecast[1:] = y_v[:-1]
-            ss_res = float(np.sum((y_v - p_v) ** 2))
-            ss_rw = float(np.sum((y_v - rw_forecast) ** 2))
-            r2_vs_rw = 1 - ss_res / max(ss_rw, 1e-10)
-        else:
-            r2_vs_rw = 0.0
+        """Fit statistics over the walk-forward rows only."""
+        y, p = self.y[MIN_TRAIN_SIZE:], self.predictions[MIN_TRAIN_SIZE:]
+        sse = float(np.sum((y - p) ** 2))
+        persistence = self.y[MIN_TRAIN_SIZE - 1 : -1]
 
         self.model_stats = {
-            "r2_oos": r2,
-            "r2_vs_rw": r2_vs_rw,
-            "rmse_oos": rmse,
-            "mae_oos": mae,
-            "n_obs": len(y_v),
+            "r2_oos": 1 - sse / max(float(np.sum((y - y.mean()) ** 2)), 1e-10),
+            # Fair value uses SAME-DAY predictors, so losing to yesterday's value
+            # (Welch & Goyal's benchmark) is not excused by it being a harder task.
+            "r2_vs_rw": 1 - sse / max(float(np.sum((y - persistence) ** 2)), 1e-10),
+            "rmse_oos": float(np.sqrt(np.mean((y - p) ** 2))),
+            "mae_oos": float(np.mean(np.abs(y - p))),
+            "n_obs": len(y),
             "n_features": len(self.feature_names),
-            "avg_model_spread": float(np.mean(self.model_spread[oos_mask])),
+            "avg_model_spread": float(np.mean(self.model_spread[MIN_TRAIN_SIZE:])),
         }
 
-    def _compute_multi_lookback_signals(self) -> None:
-        """Conformal z-scores and zone classifications for each lookback window.
+    def _compute_signals(self) -> None:
+        """Score the residual, and score a model-free yardstick the same way."""
+        self.ts_data = pd.concat([
+            pd.DataFrame({
+                "Actual": self.y,
+                "FairValue": self.predictions,
+                "Residual": self.residuals,
+                "ModelSpread": self.model_spread,
+            }),
+            score_residual(self.residuals),
+        ], axis=1)
 
-        Uses backward-looking windows to prevent look-ahead bias.
-        """
-        r = self.residuals
-        n = len(r)
-        self.lookback_data = {}
-
-        def _process_lookback(lb: int) -> tuple[int, dict] | None:
-            if n < lb:
-                return None
-            min_periods = max(lb // 2, 5)
-
-            # Native conformal prediction z-scores (fat-tail preservation)
-            z_scores, lower_bounds, upper_bounds = compute_conformal_zscores(
-                r, window=lb, min_periods=min_periods, alpha=0.05
-            )
-
-            zones = _classify_zones(z_scores)
-            buy_signals, sell_signals = _detect_crossover_signals(z_scores)
-
-            return lb, {
-                "z_scores": z_scores,
-                "zones": zones,
-                "buy_signals": buy_signals,
-                "sell_signals": sell_signals,
-                "lower_bounds": lower_bounds,
-                "upper_bounds": upper_bounds,
-            }
-
-        for lb in LOOKBACK_WINDOWS:
-            res = _process_lookback(lb)
-            if res is not None:
-                self.lookback_data[res[0]] = res[1]
-
-        self.ts_data = pd.DataFrame({
-            "Actual": self.y,
-            "FairValue": self.predictions,
-            "Residual": self.residuals,
-            "ModelSpread": self.model_spread,
-        })
-        for lb, data in self.lookback_data.items():
-            self.ts_data[f"Z_{lb}"] = data["z_scores"]
-            self.ts_data[f"Zone_{lb}"] = data["zones"]
-            self.ts_data[f"Buy_{lb}"] = data["buy_signals"]
-            self.ts_data[f"Sell_{lb}"] = data["sell_signals"]
-
-        self.lookback_data.clear()
-
-    def _compute_breadth_metrics(self) -> None:
-        """Aggregate zone/signal counts across lookback windows."""
-        n = len(self.ts_data)
-        valid_lookbacks = [lb for lb in LOOKBACK_WINDOWS if f"Z_{lb}" in self.ts_data.columns]
-        num_lb = max(len(valid_lookbacks), 1)
-
-        oversold = np.zeros(n)
-        overbought = np.zeros(n)
-        extreme_os = np.zeros(n)
-        extreme_ob = np.zeros(n)
-        buy_count = np.zeros(n)
-        sell_count = np.zeros(n)
-
-        z_scores_list = []
-
-        for lb in valid_lookbacks:
-            zones = self.ts_data[f"Zone_{lb}"].values
-            z = self.ts_data[f"Z_{lb}"].values
-
-            extreme_os += (zones == "Extreme Under")
-            oversold += (zones == "Undervalued")
-            extreme_ob += (zones == "Extreme Over")
-            overbought += (zones == "Overvalued")
-            
-            buy_count += self.ts_data[f"Buy_{lb}"].values
-            sell_count += self.ts_data[f"Sell_{lb}"].values
-
-            z_scores_list.append(z)
-
-        if z_scores_list:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=RuntimeWarning)
-                avg_z = np.nan_to_num(np.nanmean(np.vstack(z_scores_list), axis=0), nan=0.0)
-        else:
-            avg_z = np.zeros(n)
-
-        self.ts_data["OversoldBreadth"] = (oversold + extreme_os) / num_lb * 100
-        self.ts_data["OverboughtBreadth"] = (overbought + extreme_ob) / num_lb * 100
-        self.ts_data["ExtremeOversold"] = extreme_os / num_lb * 100
-        self.ts_data["ExtremeOverbought"] = extreme_ob / num_lb * 100
-        self.ts_data["BuySignalBreadth"] = buy_count
-        self.ts_data["SellSignalBreadth"] = sell_count
-        self.ts_data["AvgZ"] = avg_z
-
-        self.ts_data["ConvictionRaw"] = (
-            (overbought - oversold) / num_lb * 100
-            + (extreme_ob - extreme_os) / num_lb * 100 * 1.5
-        )
-
-    def _compute_ddm_conviction(self) -> None:
-        """Drift-Diffusion filter with mean-reverting variance."""
-        raw = self.ts_data["ConvictionRaw"].values
-        filtered, _gains, variances = drift_diffusion_filter(raw)
-        ddm_std = np.sqrt(np.maximum(variances, 0))
-
-        self.ts_data["ConvictionScore"] = filtered
-        bounded = _apply_conviction_bounds(filtered)
-        self.ts_data["ConvictionBounded"] = bounded
-        self.ts_data["ConvictionUpper"] = _apply_conviction_bounds(filtered + 1.96 * ddm_std)
-        self.ts_data["ConvictionLower"] = _apply_conviction_bounds(filtered - 1.96 * ddm_std)
-
-        regimes = []
-        for score_bounded in bounded:
-            if score_bounded < -CONVICTION_STRONG:
-                regimes.append("STRONGLY OVERSOLD")
-            elif score_bounded < -CONVICTION_WEAK:
-                regimes.append("OVERSOLD")
-            elif score_bounded > CONVICTION_STRONG:
-                regimes.append("STRONGLY OVERBOUGHT")
-            elif score_bounded > CONVICTION_WEAK:
-                regimes.append("OVERBOUGHT")
-            else:
-                regimes.append("NEUTRAL")
-        self.ts_data["Regime"] = regimes
+        trailing = pd.Series(self.y).ewm(halflife=SIMPLE_RULE_HALF_LIFE).mean().shift()
+        simple = score_residual((self.y - trailing).to_numpy())
+        self.ts_data["SimpleRuleConviction"] = simple["ConvictionBounded"]
 
     def _compute_divergences(self) -> None:
         """Swing-based divergence detection between target and residual."""
@@ -1626,7 +1212,7 @@ class FairValueEngine:
         last_low_idx = -1
         last_high_idx = -1
 
-        expanding_std = pd.Series(residual).expanding(min_periods=min(20, max(2, len(residual) // 3))).std().bfill().values
+        expanding_std = pd.Series(residual).expanding(min_periods=min(20, max(2, len(residual) // 3))).std().values
 
         for i in range(order * 2, n):
             window_price = price[i - 2 * order : i + 1]
@@ -1649,155 +1235,80 @@ class FairValueEngine:
         self.ts_data["BearishDiv"] = bear_div
 
     def _find_pivots(self, order: int = 5) -> None:
-        """Identify pivot highs/lows in the residual series."""
+        """Flag residual swing highs and lows on the day they are CONFIRMED.
+
+        A swing needs ``order`` later rows to confirm, so the flag sits that many rows
+        after the extreme itself. Marking the extreme would be look-ahead.
+        """
         r = np.asarray(self.residuals)
-        n = len(r)
-
-        conf_tops = []
-        conf_bottoms = []
-        top_vals = []
-        bottom_vals = []
-
-        for i in range(order * 2, n):
+        tops = np.zeros(len(r), dtype=bool)
+        bottoms = np.zeros(len(r), dtype=bool)
+        for i in range(MIN_TRAIN_SIZE + order * 2, len(r)):
             window = r[i - 2 * order : i + 1]
-            if np.argmax(window) == order:
-                conf_tops.append(i)
-                top_vals.append(r[i - order])
-            if np.argmin(window) == order:
-                conf_bottoms.append(i)
-                bottom_vals.append(r[i - order])
-
-        self.pivots = {
-            "tops": conf_tops,
-            "bottoms": conf_bottoms,
-            "avg_top": float(np.mean(top_vals)) if top_vals else float(np.mean(r) + np.std(r)),
-            "avg_bottom": float(np.mean(bottom_vals)) if bottom_vals else float(np.mean(r) - np.std(r)),
-        }
-
-        self.ts_data["IsPivotTop"] = False
-        self.ts_data["IsPivotBottom"] = False
-        if conf_tops:
-            self.ts_data.loc[conf_tops, "IsPivotTop"] = True
-        if conf_bottoms:
-            self.ts_data.loc[conf_bottoms, "IsPivotBottom"] = True
-
-        self.residual_stats = {
-            "mean": float(np.mean(r)),
-            "std": float(np.std(r)),
-            "current": float(r[-1]),
-            "current_zscore": float((r[-1] - np.mean(r)) / max(np.std(r), 1e-8)),
-            "percentile": float(stats.percentileofscore(r, r[-1])),
-            "min": float(np.min(r)),
-            "max": float(np.max(r)),
-        }
+            tops[i] = np.argmax(window) == order
+            bottoms[i] = np.argmin(window) == order
+        self.ts_data["IsPivotTop"] = tops
+        self.ts_data["IsPivotBottom"] = bottoms
 
     def _compute_forward_changes(self) -> None:
-        """Forward % change in the target, and forward % return on the benchmark.
+        """Forward % change from the NEXT row's close, so signals are tradable.
 
-        `FwdChg_*` is the change in the TARGET variable (e.g. PE). It is not a
-        return: PE falls on an earnings upgrade with price unchanged, so a signal
-        validated only against it has not been shown to say anything about the
-        index. `FwdRet_*` is the actual benchmark return and is what
-        get_signal_performance() uses whenever a benchmark was supplied.
+        The signal needs today's close to compute, so today's close is not a price
+        anyone could have acted on. Entry is one row later.
+
+        `FwdChg_*` is the change in the TARGET. It is not a return: PE falls on an
+        earnings upgrade with price unchanged. `FwdRet_*` is the benchmark return.
         """
         n = len(self.ts_data)
 
         def _forward_pct(series: np.ndarray, period: int) -> np.ndarray:
             fwd = np.full(n, np.nan)
-            curr = series[:-period]
-            nxt = series[period:]
-            valid = np.abs(curr) > 1e-10
-            fwd[:-period][valid] = (nxt[valid] - curr[valid]) / np.abs(curr[valid]) * 100
-            # Winsorize at ±100% to prevent extreme outliers
-            return np.clip(fwd, -100, 100)
+            if n > period + 1:
+                entry, exit_ = series[1:-period], series[1 + period:]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    change = (exit_ - entry) / np.abs(entry) * 100
+                fwd[: len(change)] = np.where(np.isfinite(change), np.clip(change, -100, 100), np.nan)
+            return fwd
 
-        y_arr = np.asarray(self.y, dtype=float)
-        for period in (5, 10, 20):
-            self.ts_data[f"FwdChg_{period}"] = _forward_pct(y_arr, period)
-
-        if self.benchmark is not None and len(self.benchmark) == n:
-            bench = np.asarray(self.benchmark, dtype=float)
-            for period in (5, 10, 20):
-                self.ts_data[f"FwdRet_{period}"] = _forward_pct(bench, period)
+        for period in FORWARD_HORIZONS:
+            self.ts_data[f"FwdChg_{period}"] = _forward_pct(self.y, period)
+            if self.benchmark is not None and len(self.benchmark) == n:
+                self.ts_data[f"FwdRet_{period}"] = _forward_pct(self.benchmark, period)
 
     def _compute_ou_diagnostics(self) -> None:
-        """OU estimation with rolling θ for uncertainty-aware projections."""
-        r = self.residuals
-        oos_r = r[MIN_TRAIN_SIZE:]
+        """Residual half-life, stationarity tests and the OU projection."""
+        r = self.residuals[MIN_TRAIN_SIZE:]
+        recent = r[-OU_WINDOW:]
+        theta_full, _, _ = ornstein_uhlenbeck_estimate(r)
+        theta, mu, sigma = ornstein_uhlenbeck_estimate(recent)
 
-        if len(oos_r) > 30:
-            theta, mu, sigma = ornstein_uhlenbeck_estimate(oos_r)
+        adf_pvalue = kpss_pvalue = float("nan")
+        if _HAS_STATSMODELS:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # KPSS p-values are clipped to a table
+                try:
+                    adf_pvalue = float(adfuller(r, autolag="AIC")[1])
+                    kpss_pvalue = float(kpss(r, regression="c", nlags="auto")[1])
+                except (ValueError, np.linalg.LinAlgError) as e:
+                    logger.warning("Stationarity tests", str(e))
 
-            try:
-                adf_pvalue = float(adfuller(oos_r, autolag="AIC")[1])
-            except Exception:
-                adf_pvalue = 1.0
-
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    kpss_pvalue = float(kpss(oos_r, regression="c", nlags="auto")[1])
-            except Exception:
-                kpss_pvalue = 0.0
-
-            dynamic_theta = theta
-
-            # Rolling θ estimation for projection uncertainty
-            window_size = min(60, len(oos_r) // 3)
-            self.theta_history = []
-            for i in range(window_size, len(oos_r)):
-                theta_roll, _, _ = ornstein_uhlenbeck_estimate(oos_r[i - window_size : i])
-                self.theta_history.append(theta_roll)
-            
-            theta_std = np.std(self.theta_history) if len(self.theta_history) > 1 else 0.0
-            
-            # Dynamic θ binds to trailing memory specifically
-            dynamic_theta = self.theta_history[-1] if self.theta_history else theta
-        else:
-            theta, mu, sigma = 0.05, 0.0, max(float(np.std(r)), 1e-6)
-            adf_pvalue = 1.0
-            kpss_pvalue = 0.0
-            dynamic_theta = theta
-            theta_std = 0.0
-
+        ratio = theta / theta_full
         self.ou_params = {
-            "theta": theta,
-            "dynamic_theta": dynamic_theta,
-            "mu": mu,
-            "sigma": sigma,
-            "half_life_base": np.log(2) / max(theta, 1e-4),
-            "half_life": np.log(2) / max(dynamic_theta, 1e-4),
-            "stationary_std": sigma / np.sqrt(2 * max(theta, 1e-4)),
+            "theta": theta, "mu": mu, "sigma": sigma,
+            "half_life": np.log(2) / theta,
+            "half_life_full": np.log(2) / theta_full,
+            "theta_stable": 0.5 <= ratio <= 2.0,
             "adf_pvalue": adf_pvalue,
             "kpss_pvalue": kpss_pvalue,
-            "theta_std": theta_std,
         }
 
-        current_r = float(r[-1])
-        proj_days = np.arange(1, OU_PROJECTION_DAYS + 1)
-        
-        # Base projection
-        self.ou_projection = mu + (current_r - mu) * np.exp(-dynamic_theta * proj_days)
-        
-        # Confidence bands from θ uncertainty
-        if theta_std > 0:
-            self.ou_projection_upper = mu + (current_r - mu) * np.exp(-(dynamic_theta - theta_std) * proj_days)
-            self.ou_projection_lower = mu + (current_r - mu) * np.exp(-(dynamic_theta + theta_std) * proj_days)
-        else:
-            self.ou_projection_upper = self.ou_projection.copy()
-            self.ou_projection_lower = self.ou_projection.copy()
+        # Exact OU predictive distribution: diffusion, not parameter error, dominates.
+        h = np.arange(1, OU_PROJECTION_DAYS + 1)
+        spread = 1.96 * sigma * np.sqrt((1 - np.exp(-2 * theta * h)) / (2 * theta))
+        self.ou_projection = mu + (float(r[-1]) - mu) * np.exp(-theta * h)
+        self.ou_projection_upper = self.ou_projection + spread
+        self.ou_projection_lower = self.ou_projection - spread
 
-    def _compute_hurst(self) -> None:
-        """Hurst exponent via DFA on OOS residuals with strict stationarity guard."""
-        oos_r = self.residuals[MIN_TRAIN_SIZE:]
-        if len(oos_r) > 30:
-            if self.ou_params.get("adf_pvalue", 1.0) > 0.05:
-                # If absolute non-stationarity is detected, DFA scaling can falsely imply trends
-                self.hurst = 0.5
-            else:
-                self.hurst = hurst_dfa(oos_r)
-        else:
-            self.hurst = 0.5
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1807,14 +1318,13 @@ class FairValueEngine:
 def get_default_sheet_url() -> str:
     """Sheet URL from Streamlit secrets, else the environment.
 
-    Must only be called after st.set_page_config(); see DEFAULT_SHEET_URL.
+    Must only be called after st.set_page_config(). Secrets are read only when a
+    secrets file exists; otherwise Streamlit prints an error box on the page.
     """
-    try:
+    if st.secrets.load_if_toml_exists():
         value = st.secrets.get("GOOGLE_SHEET_URL")
         if value:
             return str(value)
-    except Exception:
-        pass
     return os.environ.get("GOOGLE_SHEET_URL", "")
 
 
@@ -1847,7 +1357,7 @@ def load_google_sheet(sheet_url: str) -> tuple[pd.DataFrame | None, str | None]:
         try:
             df = pd.read_csv(url)
             if not df.empty:
-                return df, None
+                return coerce_numeric_text(df), None
             errors.append("empty response")
         except Exception as e:  # network, auth, parse
             errors.append(str(e))
@@ -1904,6 +1414,23 @@ def parse_dates(values: pd.Series) -> pd.Series:
     return best
 
 
+def coerce_numeric_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn text columns such as "4.86%" or "1,234.5" into numbers.
+
+    A column is converted only if at least 90% of its non-blank cells parse, so
+    labels and dates are left alone. Percentages keep their face value: "4.86%"
+    becomes 4.86, matching how the sheet's yield columns are stored.
+    """
+    out = df.copy()
+    for col in out.select_dtypes(include="object").columns:
+        text = out[col].astype("string").str.strip()
+        text = text.mask(text == "")
+        numbers = pd.to_numeric(text.str.replace(r"[,%\s]", "", regex=True), errors="coerce")
+        if text.notna().any() and numbers.notna().sum() >= 0.9 * text.notna().sum():
+            out[col] = numbers.astype(float)
+    return out
+
+
 def clean_data(
     df: pd.DataFrame,
     target: str,
@@ -1915,13 +1442,16 @@ def clean_data(
     With a date column, rows are sorted chronologically and only the first
     row for each date is kept, so a mistyped duplicate date cannot splice an
     observation into the wrong place in the series.
+
+    Gaps are filled forwards only. A series that starts late keeps its leading
+    NaNs: filling them backwards would hand the model values from years ahead.
     """
     features = [f for f in features if f != target]
     cols = [target] + features
     if date_col and date_col in df.columns:
         cols.append(date_col)
 
-    valid_cols = [c for c in cols if c in df.columns]
+    valid_cols = list(dict.fromkeys(c for c in cols if c in df.columns))
     if target not in valid_cols:
         return pd.DataFrame()
 
@@ -1932,14 +1462,107 @@ def clean_data(
         data = data.dropna(subset=[date_col]).sort_values(date_col, kind="stable")
         data = data.drop_duplicates(subset=[date_col], keep="first")
 
-    for col in [target] + features:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
+    numeric_cols = [c for c in valid_cols if c != date_col]
+    data[numeric_cols] = (
+        data[numeric_cols].apply(pd.to_numeric, errors="coerce")
+        .replace([np.inf, -np.inf], np.nan).ffill()
+    )
+    return data.dropna(subset=[target]).reset_index(drop=True)
 
-    numeric_cols = [target] + features
-    data[numeric_cols] = data[numeric_cols].ffill().bfill()
-    data = data.dropna(subset=numeric_cols)
 
-    return data.reset_index(drop=True)
+def splice_definition_breaks(
+    target: np.ndarray, benchmark: np.ndarray | None, limit: float = DEFINITION_BREAK_LIMIT,
+) -> tuple[np.ndarray, list[int]]:
+    """Rescale history across one-day jumps the benchmark does not share.
+
+    Works like a stock-split adjustment: rows before the break are multiplied by a
+    constant, so the latest definition is the reference and past signals, which are
+    scale-free, are unaffected. Applies only when the target moves with the
+    benchmark day to day (as a PE does); otherwise jumps are ordinary behaviour.
+
+    Returns:
+        (adjusted target, break rows).
+    """
+    y = np.asarray(target, dtype=np.float64)
+    if benchmark is None or len(y) < MIN_DATA_POINTS or not (y > 0).all():
+        return y, []
+    price = np.asarray(benchmark, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dy, dp = np.diff(np.log(y)), np.diff(np.log(price))
+    ok = np.isfinite(dy) & np.isfinite(dp)
+    if ok.sum() < MIN_DATA_POINTS or min(dy[ok].std(), dp[ok].std()) < 1e-12:
+        return y, []
+    if np.corrcoef(dy[ok], dp[ok])[0, 1] < 0.5:
+        return y, []
+
+    gap = np.where(ok, dy - dp, 0.0)
+    breaks = np.flatnonzero(np.abs(gap) > limit)
+    adjusted = y.copy()
+    for i in breaks:
+        adjusted[: i + 1] *= np.exp(gap[i])
+    return adjusted, [int(i) + 1 for i in breaks]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# BACKGROUND ANALYSIS JOBS
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AnalysisJob:
+    """One engine run. Outlives the browser script run that started it."""
+
+    def __init__(self) -> None:
+        self.progress: tuple[float, str] = (0.0, "Queued...")
+        self.future: Future | None = None
+
+    def report(self, fraction: float, text: str) -> None:
+        self.progress = (max(self.progress[0], min(float(fraction), 1.0)), text)
+
+
+class JobRegistry:
+    """Runs each distinct analysis once per server process.
+
+    Streamlit abandons and restarts the script on every interaction, so an engine
+    run living inside the script restarts from zero whenever the user touches a
+    control, refreshes, or reconnects. Here the run lives in a worker thread keyed
+    by its inputs: every script run asking for the same analysis attaches to the
+    same job, whether it is queued, half-way or finished.
+    """
+
+    def __init__(self, max_jobs: int = 8, workers: int = 2) -> None:
+        self._jobs: OrderedDict[str, AnalysisJob] = OrderedDict()
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aarambh")
+        self._max_jobs = max_jobs
+
+    def submit(self, key: str, run) -> AnalysisJob:
+        """Return the job for `key`, starting ``run(report)`` if there is none."""
+        with self._lock:
+            job = self._jobs.get(key)
+            failed = job is not None and job.future.done() and job.future.exception()
+            if job is None or failed:
+                job = AnalysisJob()
+                job.future = self._pool.submit(run, job.report)
+                self._jobs[key] = job
+            self._jobs.move_to_end(key)
+            finished = [k for k, j in self._jobs.items() if j.future.done() and k != key]
+            for old in finished[: max(len(self._jobs) - self._max_jobs, 0)]:
+                del self._jobs[old]
+            return job
+
+
+@st.cache_resource(show_spinner=False)
+def get_job_registry() -> JobRegistry:
+    return JobRegistry()
+
+
+def analysis_key(features: list[str], *arrays: np.ndarray | None) -> str:
+    """Fingerprint of everything the engine sees, including its own source."""
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update("\x1f".join(features).encode())
+    for array in arrays:
+        digest.update(b"-" if array is None else np.ascontiguousarray(array, dtype=float).tobytes())
+        digest.update(b"|")
+    return digest.hexdigest()
 
 
 def apply_chart_theme(fig: go.Figure) -> None:
@@ -1964,7 +1587,7 @@ def _render_header() -> None:
     st.markdown("""
     <div class="premium-header">
         <h1>AARAMBH : Fair Value Breadth</h1>
-        <div class="tagline">Walk-Forward Valuation · OU Mean-Reversion · DDM Conviction | Quantitative Reversal Analysis</div>
+        <div class="tagline">Walk-Forward Valuation · OU Mean-Reversion · Breadth Conviction | Quantitative Reversal Analysis</div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -1979,14 +1602,14 @@ def _render_landing_page() -> None:
         <div class='metric-card purple' style='min-height: 280px; justify-content: flex-start;'>
             <h3 style='color: var(--purple); margin-bottom: 0.5rem;'>🎯 Walk-Forward Fair Value</h3>
             <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Expanding-window regression with strict out-of-sample validation.
-                No look-ahead bias. Conformal z-scores preserve fat tails.
+                Rolling two-year regression. Every fair value comes from models
+                trained only on earlier days.
             </p>
             <br>
             <p style='color: var(--text-secondary); font-size: 0.85rem;'>
-                <strong>Ensemble:</strong> Ridge + Huber + ElasticNet + WLS<br>
+                <strong>Ensemble:</strong> Ridge + Huber + ElasticNet + PCA-WLS<br>
                 <strong>Validation:</strong> Walk-forward OOS (out-of-sample)<br>
-                <strong>Uncertainty:</strong> Model disagreement + Conformal bounds
+                <strong>Uncertainty:</strong> Disagreement between the four models
             </p>
         </div>
         """, unsafe_allow_html=True)
@@ -1996,14 +1619,14 @@ def _render_landing_page() -> None:
         <div class='metric-card info' style='min-height: 280px; justify-content: flex-start;'>
             <h3 style='color: var(--info-cyan); margin-bottom: 0.5rem;'>📉 OU Mean-Reversion</h3>
             <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Andrews (1993) median-unbiased half-life estimation.
-                Rolling θ for projection uncertainty bands.
+                How fast the gap to fair value has been closing,
+                with bias-corrected half-life and a projected range.
             </p>
             <br>
             <p style='color: var(--text-secondary); font-size: 0.85rem;'>
-                <strong>Output:</strong> Half-life ± confidence<br>
-                <strong>Projection:</strong> 90-day path with bands<br>
-                <strong>Validation:</strong> DFA Hurst exponent (ADF-guarded)
+                <strong>Output:</strong> Half-life, past year and full history<br>
+                <strong>Projection:</strong> 90-day path with 95% range<br>
+                <strong>Validation:</strong> ADF, KPSS and DFA Hurst
             </p>
         </div>
         """, unsafe_allow_html=True)
@@ -2011,15 +1634,15 @@ def _render_landing_page() -> None:
     with col3:
         st.markdown("""
         <div class='metric-card primary' style='min-height: 280px; justify-content: flex-start;'>
-            <h3 style='color: var(--primary-color); margin-bottom: 0.5rem;'>📊 DDM Conviction</h3>
+            <h3 style='color: var(--primary-color); margin-bottom: 0.5rem;'>📊 Breadth Conviction</h3>
             <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Leaky evidence integration over multi-lookback breadth,
-                with bands from the EWMA standard error of the smoothed level.
+                Agreement across five lookbacks, smoothed over about two weeks,
+                and scored against what the index did next.
             </p>
             <br>
             <p style='color: var(--text-secondary); font-size: 0.85rem;'>
                 <strong>Lookbacks:</strong> 5D, 10D, 20D, 50D, 100D<br>
-                <strong>Smoothing:</strong> Leaky DDM + MR variance<br>
+                <strong>Smoothing:</strong> Leaky integrator (λ = 0.08)<br>
                 <strong>Range:</strong> Soft-bounded ±100
             </p>
         </div>
@@ -2063,41 +1686,66 @@ def _render_metric_card(label: str, value: str, subtext: str = "", color_class: 
     )
 
 
-def _render_primary_signal(signal, model_stats, regime_stats, ts) -> None:
-    """Render Primary Signal card - always visible above tabs."""
-    
-    signal_class = (
-        "undervalued" if signal["signal"] == "BUY"
-        else "overvalued" if signal["signal"] == "SELL"
-        else "fair"
+def _track_record(performance: dict, side: str) -> str:
+    """One sentence on how past signals of this kind actually did."""
+    horizon = FORWARD_HORIZONS[-1]
+    record = performance[horizon][side]
+    if record["episodes"] < 3:
+        return f"There are too few past {side.upper()} signals to judge."
+    on_returns = record_basis(performance) == "benchmark return"
+    unit = "return versus buy-and-hold" if on_returns else "change in the target versus its average"
+    advantage = record["excess"] if side == "buy" else -record["excess"]
+    verdict = (
+        "statistically reliable after adjusting for multiple tests"
+        if record["p_adjusted"] < 0.05 and record["excess"] > 0
+        else "not statistically distinguishable from luck"
     )
-    signal_emoji = "🟢" if signal["signal"] == "BUY" else "🔴" if signal["signal"] == "SELL" else "🟡"
+    return (
+        f"Track record: over the {horizon} trading days after past {side.upper()} days, the {unit} averaged "
+        f"{advantage:+.2f}% across {record['episodes']} separate episodes, which is {verdict} "
+        f"(adjusted p = {record['p_adjusted']:.2f})."
+    )
 
-    # Determine divergence indicator
+
+def record_basis(performance: dict) -> str:
+    return performance[FORWARD_HORIZONS[0]]["basis"]
+
+
+def _render_primary_signal(signal: dict, performance: dict) -> None:
+    """Render the signal card, always visible above the tabs."""
+    call = signal["signal"]
+    signal_class = {"BUY": "undervalued", "SELL": "overvalued"}.get(call, "fair")
+    signal_emoji = {"BUY": "🟢", "SELL": "🔴"}.get(call, "🟡")
+
+    badges = ""
     if signal["has_bullish_div"]:
-        div_badge = '<span class="status-badge buy">🔔 BULLISH DIVERGENCE</span>'
-    elif signal["has_bearish_div"]:
-        div_badge = '<span class="status-badge sell">🔔 BEARISH DIVERGENCE</span>'
-    else:
-        div_badge = ""
+        badges += ' • <span class="status-badge buy">🔔 BULLISH DIVERGENCE</span>'
+    if signal["has_bearish_div"]:
+        badges += ' • <span class="status-badge sell">🔔 BEARISH DIVERGENCE</span>'
 
-    # Generate layman explanation based on signal
-    if signal["signal"] == "BUY":
-        explanation = f"Market is trading below fair value across {signal['oversold_breadth']:.0f}% of lookback windows. Historical data suggests this is a buying opportunity."
-    elif signal["signal"] == "SELL":
-        explanation = f"Market is trading above fair value across {signal['overbought_breadth']:.0f}% of lookback windows. Historical data suggests this is a selling opportunity."
+    if call == "HOLD":
+        explanation = (
+            f"Smoothed conviction is {signal['conviction_score']:+.0f}, inside the neutral zone "
+            f"(−{CONVICTION_WEAK} to +{CONVICTION_WEAK}). The gap to fair value is not unusual by its recent history."
+        )
     else:
-        explanation = f"Market is near fair value. Conviction score ({signal['conviction_score']:+.0f}) is in neutral zone (−20 to +20). No strong directional signal."
+        side, breadth = (
+            ("below", signal["oversold_breadth"]) if call == "BUY" else ("above", signal["overbought_breadth"])
+        )
+        explanation = (
+            f"Smoothed conviction is {signal['conviction_score']:+.0f}: the target has been unusually far {side} "
+            f"where its predictors put it. Right now {breadth:.0f}% of lookbacks agree. "
+            f"{_track_record(performance, call.lower())}"
+        )
 
     st.markdown(
-        f'<div class="signal-card {html.escape(signal_class)}" style="padding: 1.5rem;">'
+        f'<div class="signal-card {signal_class}" style="padding: 1.5rem;">'
         f'<div class="label">WALK-FORWARD SIGNAL</div>'
-        f'<div class="value">{signal_emoji} {html.escape(signal["signal"])}</div>'
+        f'<div class="value">{signal_emoji} {call}</div>'
         f'<div class="subtext">'
-        f'<strong>{html.escape(signal["strength"])}</strong> Strength • '
-        f'<strong>{html.escape(signal["confidence"])}</strong> Confidence • '
-        f'OU t½ = <strong>{signal["ou_half_life"]:.0f}d</strong>'
-        f'{"" if not div_badge else " • " + div_badge}'
+        f'<strong>{signal["strength"]}</strong> Strength • '
+        f'<strong>{signal["agreement"]}</strong> Lookback Agreement • '
+        f'Gap half-life <strong>{signal["ou_half_life"]:.0f}d</strong>{badges}'
         f'</div>'
         f'<div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-color); font-size: 0.85rem; line-height: 1.5; color: var(--text-secondary);">'
         f'<strong>Why this signal?</strong> {html.escape(explanation)}'
@@ -2105,11 +1753,11 @@ def _render_primary_signal(signal, model_stats, regime_stats, ts) -> None:
         f'</div>',
         unsafe_allow_html=True,
     )
-    
+
     st.markdown("---")
 
 
-def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target) -> None:
+def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target, performance) -> None:
     """Dashboard tab content (excluding Primary Signal which is now above tabs)."""
 
     # ══════════════════════════════════════════════════════════════════════════════
@@ -2118,7 +1766,7 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
 
     st.markdown("##### Base Conviction Score")
     st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Raw breadth differential: Oversold% − Overbought% across all lookbacks. '
+        '<p style="color: #888; font-size: 0.85rem;">Overbought% − Oversold% across all lookbacks, with extreme readings weighted 1.5×. '
         'Negative = oversold bias, Positive = overbought bias.</p>',
         unsafe_allow_html=True,
     )
@@ -2175,7 +1823,7 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
             height=350,
             xaxis_title=None,
             yaxis_title="Conviction",
-            yaxis=dict(range=[-100, 100], tickfont=dict(size=10)),
+            yaxis=dict(range=[-155, 155], tickfont=dict(size=10)),
             margin=dict(t=10, l=60, r=20, b=10),
             showlegend=False,
         )
@@ -2185,21 +1833,20 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     st.markdown("---")
 
     # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 2: DDM CONVICTION — Full width (the smoothed, bounded signal)
+    # ROW 2: SMOOTHED CONVICTION — Full width (the smoothed, bounded signal)
     # ══════════════════════════════════════════════════════════════════════════════
 
     st.markdown("##### Smoothed Conviction \u00b7 Leaky Integrator")
     st.markdown(
         '<p style="color: #888; font-size: 0.85rem;">Leaky integration of raw breadth conviction (unity gain). '
-        'Bands are \u00b11.96 standard errors of the exponentially-weighted level \u2014 they widen when the raw '
-        'series thrashes around the smoothed path. Not a posterior credible interval.</p>',
+        'The band widens when raw breadth thrashes around the smoothed line. It is a stability gauge, not a '
+        'confidence interval for the signal.</p>',
         unsafe_allow_html=True,
     )
 
     fig_conv = go.Figure()
 
     if "ConvictionUpper" in ts_filtered.columns:
-        # 95% confidence band
         fig_conv.add_trace(go.Scatter(
             x=x_axis, y=ts_filtered["ConvictionUpper"],
             mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip",
@@ -2207,26 +1854,27 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
         fig_conv.add_trace(go.Scatter(
             x=x_axis, y=ts_filtered["ConvictionLower"],
             mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip",
-            fill="tonexty", fillcolor="rgba(255,195,0,0.10)", name="95% Band",
+            fill="tonexty", fillcolor="rgba(255,195,0,0.10)", name="Stability Band",
         ))
 
     # Area fills for conviction zones
     fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionScore"].clip(lower=0),
+        x=x_axis, y=ts_filtered["ConvictionBounded"].clip(lower=0),
         fill="tozeroy", fillcolor="rgba(239,68,68,0.12)", line=dict(width=0), showlegend=False,
     ))
     fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionScore"].clip(upper=0),
+        x=x_axis, y=ts_filtered["ConvictionBounded"].clip(upper=0),
         fill="tozeroy", fillcolor="rgba(16,185,129,0.12)", line=dict(width=0), showlegend=False,
     ))
 
-    # DDM conviction line
+    # Smoothed line
     fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionScore"], mode="lines", name="DDM Conviction",
+        x=x_axis, y=ts_filtered["ConvictionBounded"], mode="lines", name="Smoothed Conviction",
         line=dict(color=COLOR_GOLD, width=2.5),
     ))
 
-    # Subtle zero reference line only
+    for level in (CONVICTION_WEAK, -CONVICTION_WEAK):  # where BUY and SELL begin
+        fig_conv.add_hline(y=level, line_dash="dot", line_color="rgba(255,255,255,0.25)", line_width=1)
     fig_conv.add_hline(y=0, line_color="rgba(255,255,255,0.15)", line_width=1)
 
     fig_conv.update_layout(
@@ -2245,30 +1893,21 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     conviction_upper = signal["conviction_upper"]
     conviction_lower = signal["conviction_lower"]
     
-    if conviction_val > 40:
-        regime_title = "STRONG OVERBOUGHT"
-        regime_desc = f"DDM conviction at {conviction_val:+.0f} indicates extreme overbought conditions. The accumulated evidence strongly favors mean-reversion lower. Consider reducing exposure or preparing short opportunities."
-    elif conviction_val > 20:
-        regime_title = "MODERATE OVERBOUGHT"
-        regime_desc = f"DDM conviction at {conviction_val:+.0f} suggests overbought bias. Evidence accumulation is positive but not at extreme levels. Monitor for potential weakening momentum."
-    elif conviction_val > -20:
+    call, strength, regime = classify_conviction(conviction_val)
+    if call == "HOLD":
         regime_title = "NEUTRAL ZONE"
-        regime_desc = f"DDM conviction at {conviction_val:+.0f} indicates balanced evidence. The Drift-Diffusion model shows no strong directional bias. Wait for clearer signals before taking action."
-    elif conviction_val > -40:
-        regime_title = "MODERATE OVERSOLD"
-        regime_desc = f"DDM conviction at {conviction_val:+.0f} suggests oversold bias. Evidence accumulation is negative but not at extreme levels. Consider preparing for potential long opportunities."
+        regime_desc = (f"Smoothed conviction is {conviction_val:+.0f}. Cheap and expensive readings across the "
+                       f"lookbacks roughly cancel, so there is no directional signal.")
     else:
-        regime_title = "STRONG OVERSOLD"
-        regime_desc = f"DDM conviction at {conviction_val:+.0f} indicates extreme oversold conditions. The accumulated evidence strongly favors mean-reversion higher. Consider building long positions."
+        regime_title = f"{strength} {'OVERSOLD' if call == 'BUY' else 'OVERBOUGHT'}"
+        regime_desc = (f"Smoothed conviction is {conviction_val:+.0f}. The gap to fair value has been persistently "
+                       f"{'low' if call == 'BUY' else 'high'} for its own recent history. "
+                       f"{_track_record(performance, call.lower())}")
 
-    # Confidence band width analysis
-    band_width = conviction_upper - conviction_lower
-    if band_width < 30:
-        confidence_note = f"Narrow band ({band_width:.0f} points) suggests high conviction in current reading."
-    elif band_width > 60:
-        confidence_note = f"Wide band ({band_width:.0f} points) suggests elevated uncertainty; weight signal less heavily."
-    else:
-        confidence_note = f"Moderate uncertainty range ({band_width:.0f} points)."
+    confidence_note = (
+        f"Band width {conviction_upper - conviction_lower:.0f} points: how much raw breadth has been jumping around "
+        f"the smoothed line. It says nothing about whether the signal is right."
+    )
 
     st.markdown(f"""
     <div class="metric-card" style="padding: 1.25rem;">
@@ -2301,58 +1940,21 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
         curr_regime = signal["regime"]
         regime_short = curr_regime.replace("STRONGLY ", "").replace("OVERSOLD", "OS").replace("OVERBOUGHT", "OB")
         regime_color = "success" if "OVERSOLD" in curr_regime else "danger" if "OVERBOUGHT" in curr_regime else "neutral"
-        _render_metric_card("CURRENT REGIME", regime_short, f"OU t½ = {signal['ou_half_life']:.0f}d", regime_color)
+        _render_metric_card("CURRENT REGIME", regime_short, f"Gap half-life {signal['ou_half_life']:.0f}d", regime_color)
 
     st.markdown("")
 
-    # Bottom row: Regime Interpretation card (full width spanning all 3 columns)
-    # Generate dynamic interpretation based on regime distribution
+    # Bottom row: how the whole history splits between regimes
     total = len(ts)
-    os_strong = regime_stats["strongly_oversold"]
-    os_mod = regime_stats["oversold"]
-    os_total = os_strong + os_mod
-    ob_strong = regime_stats["strongly_overbought"]
-    ob_mod = regime_stats["overbought"]
-    ob_total = ob_strong + ob_mod
-    neutral_count = regime_stats["neutral"]
-    
-    os_pct = os_total / total * 100
-    ob_pct = ob_total / total * 100
-    neutral_pct = neutral_count / total * 100
-    
-    if os_pct > 50:
-        interp_title = "OVERSOLD DOMINANT"
-        if os_strong > os_mod:
-            intensity = f"Strong oversold signals ({os_strong} periods) outweigh moderate oversold ({os_mod} periods), indicating deep valuation dislocations."
-        else:
-            intensity = f"Moderate oversold signals ({os_mod} periods) dominate with {os_strong} strong oversold periods, suggesting sustained buying pressure."
-        interp_text = (
-            f"Market has spent {os_pct:.0f}% of the analyzed period in oversold conditions ({os_total} out of {total} observations). "
-            f"{intensity} "
-            f"Neutral regimes account for only {neutral_pct:.0f}% ({neutral_count} periods), while overbought conditions are rare at {ob_pct:.0f}% ({ob_total} periods). "
-            f"This regime distribution historically correlates with favorable forward returns for patient capital deployment."
-        )
-    elif ob_pct > 50:
-        interp_title = "OVERBOUGHT DOMINANT"
-        if ob_strong > ob_mod:
-            intensity = f"Strong overbought signals ({ob_strong} periods) outweigh moderate overbought ({ob_mod} periods), indicating elevated valuation risk."
-        else:
-            intensity = f"Moderate overbought signals ({ob_mod} periods) dominate with {ob_strong} strong overbought periods, suggesting stretched valuations."
-        interp_text = (
-            f"Market has spent {ob_pct:.0f}% of the analyzed period in overbought conditions ({ob_total} out of {total} observations). "
-            f"{intensity} "
-            f"Neutral regimes account for only {neutral_pct:.0f}% ({neutral_count} periods), while oversold conditions are rare at {os_pct:.0f}% ({os_total} periods). "
-            f"This regime distribution historically correlates with elevated downside risk and favors defensive positioning or profit-taking."
-        )
-    else:
-        interp_title = "BALANCED REGIME"
-        interp_text = (
-            f"Market has oscillated between regimes without establishing clear directional dominance. "
-            f"Neutral conditions prevail at {neutral_pct:.0f}% ({neutral_count} periods), while oversold ({os_pct:.0f}%, {os_total} periods) and overbought ({ob_pct:.0f}%, {ob_total} periods) conditions are roughly balanced. "
-            f"This mixed regime distribution suggests a range-bound market environment where stock selection and tactical entry points matter more than broad directional bets. "
-            f"Current signal should be weighted against this broader regime context and confirmed with additional technical or fundamental catalysts."
-        )
-    
+    os_total = regime_stats["strongly_oversold"] + regime_stats["oversold"]
+    ob_total = regime_stats["strongly_overbought"] + regime_stats["overbought"]
+    interp_title = "TIME SPENT IN EACH REGIME"
+    interp_text = (
+        f"Over {total:,} observations: oversold {os_total / total:.0%} ({regime_stats['strongly_oversold']} strongly), "
+        f"neutral {regime_stats['neutral'] / total:.0%}, overbought {ob_total / total:.0%} "
+        f"({regime_stats['strongly_overbought']} strongly)."
+    )
+
     st.markdown(f"""
     <div class="metric-card" style="padding: 1.25rem;">
         <h4 style="color: var(--text-muted); font-size: 0.75rem; margin-bottom: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;">{interp_title}</h4>
@@ -2392,11 +1994,10 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
 
     if model_stats.get("r2_vs_rw", 0.0) < 0:
         st.warning(
-            f"**Fair value is a worse forecast of the target than yesterday's value** "
-            f"(R² vs random walk = {model_stats.get('r2_vs_rw', 0.0):+.1f}). A high OOS R² "
-            "is measured against the unconditional mean, which a near-unit-root series beats trivially. Read the "
-            "residual as a mean-reverting state variable, not as evidence that the model predicts the target — "
-            "and note that most of the residual's variance is model error rather than mispricing.",
+            f"**Fair value tracks the target far less closely than yesterday's value does** "
+            f"(R² vs random walk = {model_stats['r2_vs_rw']:+.1f}). The OOS R² beside it looks high only because "
+            "it is measured against a flat average, which any slow-moving series beats. Read the gap as a "
+            "gauge of relative cheapness, not as a forecast.",
             icon="⚠️",
         )
 
@@ -2407,7 +2008,7 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     # ══════════════════════════════════════════════════════════════════════════════
     
     st.markdown("##### Actual vs Walk-Forward Fair Value")
-    st.markdown('<p style="color: #888; font-size: 0.85rem;">Out-of-sample ensemble prediction with model uncertainty bands</p>', unsafe_allow_html=True)
+    st.markdown('<p style="color: #888; font-size: 0.85rem;">Out-of-sample ensemble prediction. The blue band is disagreement between the four models; the gold band is the 95% range for the gap if it keeps reverting as it has over the past year.</p>', unsafe_allow_html=True)
 
     fig = make_subplots(rows=2, cols=1, row_heights=[0.6, 0.4], shared_xaxes=True, vertical_spacing=0.05)
 
@@ -2430,7 +2031,7 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
         fig.add_trace(go.Scatter(
             x=x_axis, y=lower, mode="lines", line=dict(width=0),
             fill="tonexty", fillcolor="rgba(6,182,212,0.08)",
-            name="Model Uncertainty", hoverinfo="skip",
+            name="Model Disagreement", hoverinfo="skip",
         ), row=1, col=1)
 
     bar_colors = [COLOR_GREEN if r < 0 else COLOR_RED for r in ts_filtered["Residual"]]
@@ -2459,7 +2060,7 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
                 x=proj_dates, y=engine.ou_projection_lower,
                 mode="lines", line=dict(width=0),
                 fill="tonexty", fillcolor="rgba(255,195,0,0.15)",
-                name="θ Uncertainty", hoverinfo="skip",
+                name="95% Range", hoverinfo="skip",
             ), row=2, col=1)
 
     fig.update_layout(height=550, legend=dict(orientation="h", yanchor="bottom", y=1.02))
@@ -2604,142 +2205,136 @@ def _render_tab_data(ts_filtered, ts, active_target) -> None:
     )
 
 
-def _render_tab_ml_diagnostics(engine, ts_filtered, x_axis, x_title, signal, model_stats) -> None:
-    """ML Diagnostics: Ensemble weight behavior, PCA mappings, and feature-impact tracking."""
+def _render_tab_ml_diagnostics(engine, ts, signal, performance) -> None:
+    """ML Diagnostics: gap dynamics, predictor weights and the signal track record."""
 
-    st.markdown("##### OU Mean-Reversion Diagnostics")
-    
-    theta_status = "✅ Stable" if signal.get("theta_stable", True) else "⚠️ Unstable"
-    stationarity = "Stationary ✅" if signal['adf_pvalue'] < 0.05 and signal['kpss_pvalue'] > 0.05 else "Non-Stationary ⚠️"
+    st.markdown("##### Gap Dynamics")
 
+    adf, kpss_p = signal["adf_pvalue"], signal["kpss_pvalue"]
+    show_p = lambda p: f"{p:.3f}" if np.isfinite(p) else "N/A"
     ou_col1, ou_col2, ou_col3 = st.columns(3)
-    
     with ou_col1:
-        _render_metric_card("OU Half-Life", f"{signal['ou_half_life']:.0f}d", "Andrews MU estimator", "primary")
-    
+        _render_metric_card("Gap Half-Life", f"{signal['ou_half_life']:.0f}d",
+                            f"Past year · {signal['ou_half_life_full']:.0f}d over full history", "primary")
     with ou_col2:
-        adf_class = "success" if signal['adf_pvalue'] < 0.05 else "danger"
-        _render_metric_card("ADF p-value", f"{signal['adf_pvalue']:.3f}", "Unit root test", adf_class)
-    
+        _render_metric_card("ADF p-value", show_p(adf), "Low = gap reverts", "success" if adf < 0.05 else "danger")
     with ou_col3:
-        kpss_class = "success" if signal['kpss_pvalue'] > 0.05 else "danger"
-        _render_metric_card("KPSS p-value", f"{signal['kpss_pvalue']:.3f}", "Stationarity test", kpss_class)
+        _render_metric_card("KPSS p-value", show_p(kpss_p), "High = no drift detected",
+                            "success" if kpss_p > 0.05 else "danger")
 
     st.markdown("")
-    st.markdown(f"**Stationarity:** {stationarity} | **θ Stability:** {theta_status}")
+    stationarity = "stationary ✅" if adf < 0.05 and kpss_p > 0.05 else "mixed or non-stationary ⚠️"
+    speed = "in line with ✅" if signal["theta_stable"] else "more than 2× away from ⚠️"
+    st.markdown(f"**Gap:** {stationarity} | **Current reversion speed:** {speed} its full history")
 
     st.markdown("---")
     st.markdown("##### Feature Impact")
-    st.markdown('<p style="color: #888; font-size: 0.85rem;">Current predictor contributions to fair value estimation</p>', unsafe_allow_html=True)
+    st.markdown('<p style="color: #888; font-size: 0.85rem;">Share of the ensemble\'s standardised coefficients. '
+                'Correlated predictors split weight arbitrarily between them.</p>', unsafe_allow_html=True)
 
-    feature_history = engine.get_feature_impact_history()
-    if not feature_history.empty:
-        # Show latest feature impacts as horizontal bar chart
-        if hasattr(engine, "latest_feature_impacts") and engine.latest_feature_impacts:
-            impacts = engine.latest_feature_impacts
-            labels = list(impacts.keys())[::-1]
-            vals = list(impacts.values())[::-1]
+    impacts = engine.latest_feature_impacts
+    if impacts:
+        fig_imp = go.Figure(go.Bar(
+            x=list(impacts.values())[::-1], y=list(impacts)[::-1], orientation="h",
+            marker=dict(color=COLOR_CYAN, opacity=0.8), hovertemplate="%{y}: %{x:.1f}%<extra></extra>",
+        ))
+        fig_imp.update_layout(height=max(280, len(impacts) * 32), xaxis_title="Contribution %", showlegend=False)
+        apply_chart_theme(fig_imp)
+        st.plotly_chart(fig_imp)
 
-            # Create gradient colors based on impact magnitude
-            colors = []
-            max_val = max(vals) if vals else 1
-            for v in vals:
-                intensity = v / max_val
-                r = int(6 + (255 - 6) * intensity)
-                g = int(182 + (212 - 182) * intensity)
-                b = int(212 + (182 - 212) * intensity)
-                colors.append(f"rgba({r},{g},{b},0.8)")
-
-            fig_imp = go.Figure(go.Bar(
-                x=vals, y=labels, orientation="h",
-                marker=dict(color=colors),
-                hovertemplate="%{y}: %{x:.1f}%<extra></extra>"
-            ))
-            fig_imp.update_layout(
-                height=max(280, len(labels) * 32),
-                xaxis_title="Contribution %",
-                xaxis=dict(tickfont=dict(size=9), zeroline=True, zerolinecolor="rgba(255,255,255,0.1)"),
-                yaxis=dict(tickfont=dict(size=9)),
-                margin=dict(t=10, l=10, r=20, b=10),
-                showlegend=False,
-            )
-            apply_chart_theme(fig_imp)
-            st.plotly_chart(fig_imp)
-
-        # Feature impact history table (only show if data exists)
-        if not feature_history.empty and len(feature_history) > 0:
-            st.markdown("###### Impact History")
-            st.dataframe(feature_history.tail(10), hide_index=True, height=200)
+        history = engine.get_feature_impact_history()
+        history.insert(0, "Refit Date", ts["Date"].to_numpy()[history.pop("index").to_numpy()])
+        if pd.api.types.is_datetime64_any_dtype(history["Refit Date"]):
+            history["Refit Date"] = history["Refit Date"].dt.date
+        st.markdown("###### Impact History (last 10 refits)")
+        st.dataframe(history.tail(10).round(1), hide_index=True, height=200)
     else:
         st.info("Feature impact data not available for current configuration.")
 
     st.markdown("---")
-    perf = engine.get_signal_performance()
-    basis = perf[5].get("basis", "target change")
-    on_returns = basis == "benchmark return"
-
-    st.markdown("##### Signal Performance vs Buy-and-Hold" if on_returns
-                else "##### Signal Performance (forward change in target)")
-    if on_returns:
-        st.markdown(
-            '<p style="color: #888;">Benchmark returns. <strong>Excess</strong> is the signal\'s return '
-            'minus buy-and-hold over the identical eligible sample, and the t-statistic tests the excess, '
-            'not the raw return \u2014 a signal firing in a market with upward drift earns a positive raw '
-            'return for free. Newey\u2013West HAC errors (overlapping windows). No transaction costs; '
-            'thresholds were chosen in-sample.</p>',
-            unsafe_allow_html=True,
-        )
-    else:
+    on_returns = record_basis(performance) == "benchmark return"
+    st.markdown("##### Signal Track Record vs Buy-and-Hold" if on_returns
+                else "##### Signal Track Record (forward change in target)")
+    st.markdown(
+        '<p style="color: #888;"><strong>Excess</strong> is the average after a signal minus the average over all '
+        'days, signed so positive means the signal was right. Entry is at the next close. <strong>Episodes</strong> '
+        'counts separate signal runs: the real sample size. <strong>p</strong> is the share of placebo signals with '
+        'the same clustering that did at least as well; <strong>adjusted p</strong> allows for testing six things at '
+        'once, and only below 0.05 counts as evidence. No transaction costs.</p>',
+        unsafe_allow_html=True,
+    )
+    if not on_returns:
         st.warning(
-            "No benchmark column selected, so these are forward changes in the **target variable**, "
-            "not returns. A PE ratio falls on an earnings upgrade with price unchanged, so this does "
-            "not establish that signals say anything about the index. Select a benchmark price column "
-            "in the sidebar to measure against buy-and-hold.",
-            icon="\u26a0\ufe0f",
+            "No benchmark column selected, so these are forward changes in the **target**, not returns. "
+            "A PE falls on an earnings upgrade with price unchanged, so this does not establish that signals "
+            "say anything about the index.",
+            icon="⚠️",
         )
 
-    perf_rows = []
-    for period in (5, 10, 20):
-        p = perf[period]
-        buy_sig = "\u2705" if p["buy_p_value"] < 0.05 else "\u26a0\ufe0f" if p["buy_p_value"] < 0.10 else ""
-        sell_sig = "\u2705" if p["sell_p_value"] < 0.05 else "\u26a0\ufe0f" if p["sell_p_value"] < 0.10 else ""
+    rows = []
+    for period in FORWARD_HORIZONS:
+        for label, side in (("🟢 BUY", "buy"), ("🔴 SELL", "sell"), ("BUY, simple rule", "simple")):
+            r = performance[period][side]
+            has = r["count"] > 0
+            rows.append({
+                "Horizon": f"{period} days",
+                "Signal": label,
+                "Hold Throughout": f"{performance[period]['bench_avg']:+.2f}%",
+                "After Signal": f"{r['avg']:+.2f}%" if has else "N/A",
+                "Excess": f"{r['excess']:+.2f}%" if has else "N/A",
+                "p": f"{r['p_value']:.3f}" if has else "N/A",
+                "Adjusted p": f"{r['p_adjusted']:.2f}" if has and "p_adjusted" in r else "—",
+                "Episodes": r["episodes"],
+                "Signal Days": r["count"],
+            })
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
 
-        perf_rows.append({
-            "Holding Period": f"{period} Days",
-            "Buy & Hold": f"{p['bench_avg']:+.2f}%",
-            "Buy Avg": f"{p['buy_avg']:+.2f}%" if p["buy_count"] > 0 else "N/A",
-            "Buy Excess": f"{p['buy_excess']:+.2f}%" if p["buy_count"] > 0 else "N/A",
-            "Buy t (excess)": f"{p['buy_t_stat']:.2f} {buy_sig}" if p["buy_count"] > 0 else "N/A",
-            "Buy p": f"{p['buy_p_value']:.3f}" if p["buy_count"] > 0 else "N/A",
-            "Buy N": p["buy_count"],
-            "Sell Avg": f"{p['sell_avg']:+.2f}%" if p["sell_count"] > 0 else "N/A",
-            "Sell Excess": f"{p['sell_excess']:+.2f}%" if p["sell_count"] > 0 else "N/A",
-            "Sell t (excess)": f"{p['sell_t_stat']:.2f} {sell_sig}" if p["sell_count"] > 0 else "N/A",
-            "Sell p": f"{p['sell_p_value']:.3f}" if p["sell_count"] > 0 else "N/A",
-            "Sell N": p["sell_count"],
-        })
-
-    st.dataframe(pd.DataFrame(perf_rows), hide_index=True)
-
-    # Name the BUY/SELL asymmetry rather than letting the table imply symmetry
-    if on_returns:
-        weak_sides = [
-            side for side, key in (("SELL", "sell"), ("BUY", "buy"))
-            if all(perf[h][f"{key}_p_value"] >= 0.10 or perf[h][f"{key}_excess"] <= 0
-                   for h in (5, 10, 20))
-        ]
-        if weak_sides:
-            st.info(
-                f"**{' and '.join(weak_sides)} signals show no measurable edge over buy-and-hold "
-                f"on this data** at any horizon. The engine scores both directions symmetrically; "
-                f"the evidence does not. Treat the weaker side as a state description, not a trade.",
-                icon="\u2139\ufe0f",
-            )
+    reliable = [
+        f"{side.upper()} at {h} days" for h in FORWARD_HORIZONS for side in ("buy", "sell")
+        if performance[h][side]["p_adjusted"] < 0.05 and performance[h][side]["excess"] > 0
+    ]
+    last = performance[FORWARD_HORIZONS[-1]]
+    beats_simple = last["buy"]["excess"] > last["simple"]["excess"]
+    st.info(
+        ("**Reliable on this data:** " + ", ".join(reliable) + ". " if reliable else
+         "**No signal has a statistically reliable edge on this data.** ")
+        + f"The *simple rule* row uses no model at all, only the target against its own trailing average. At "
+          f"{FORWARD_HORIZONS[-1]} days its BUY excess is {last['simple']['excess']:+.2f}% against the model's "
+          f"{last['buy']['excess']:+.2f}%"
+        + (". A small gap between them means the model is adding little." if beats_simple
+           else ", so the model is not adding value there."),
+        icon="ℹ️",
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # MAIN APPLICATION
 # ══════════════════════════════════════════════════════════════════════════════
+
+ACTIVE_CONFIG_KEYS = ("active_target", "active_date", "active_benchmark", "active_features")
+
+
+def _active_configuration(df: pd.DataFrame, numeric_cols: list[str], all_cols: list[str]) -> dict:
+    """The configuration the engine runs on, seeded with defaults on first use.
+
+    Seeding matters: with nothing stored, the widgets themselves acted as the active
+    configuration, so touching one started an analysis and Apply started another.
+    """
+    state = st.session_state
+    if state.get("active_target") not in numeric_cols:
+        state["active_target"] = "NIFTY50_PE" if "NIFTY50_PE" in numeric_cols else numeric_cols[0]
+    if state.get("active_date") not in ["None"] + all_cols:
+        state["active_date"] = next((c for c in all_cols if "date" in c.lower()), "None")
+    if state.get("active_benchmark") not in ["None"] + numeric_cols:
+        usable = DEFAULT_BENCHMARK in numeric_cols and state["active_target"] != DEFAULT_BENCHMARK
+        state["active_benchmark"] = DEFAULT_BENCHMARK if usable else "None"
+    if "active_features" not in state:
+        taken = (state["active_target"], state["active_benchmark"])
+        available = [c for c in numeric_cols if c not in taken]
+        defaults = [p for p in DEFAULT_PREDICTORS if p in available]
+        state["active_features"] = tuple(defaults or available[:3])
+    return {name: state[f"active_{name}"] for name in ("target", "date", "benchmark", "features")}
+
 
 def main() -> None:
     # ── Sidebar: Data Source ──────────────────────────────────────────────
@@ -2753,62 +2348,52 @@ def main() -> None:
         st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
 
         st.markdown('<div class="sidebar-title">📁 Data Source</div>', unsafe_allow_html=True)
-        data_source = st.radio(
-            "Source", ["📊 Google Sheets", "📤 Upload"],
-            horizontal=True, label_visibility="collapsed",
-            index=0  # Default to Google Sheets
-        )
-
-        df = None
-
-        # State tracking for button text
-        has_data = "data" in st.session_state and "run_analysis" in st.session_state
-
-        if data_source == "📤 Upload":
-            uploaded_file = st.file_uploader("CSV/Excel", type=["csv", "xlsx"], label_visibility="collapsed")
-            if uploaded_file:
-                try:
-                    df = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
-                except Exception as e:
-                    st.error(f"Error: {e}")
-                    return
-
-                # Show Run Analysis button for uploaded file
-                if not has_data:
-                    if st.button("🚀 Run Analysis", type="primary"):
-                        st.session_state.pop("engine", None)
-                        st.session_state.pop("engine_cache", None)
-                        st.session_state["data"] = df
-                        st.session_state["run_analysis"] = True
-                        st.rerun()
-            else:
-                st.info("📤 Upload a CSV or Excel file to begin analysis")
+        # Data enters the session only through Run Analysis, so choosing a file or
+        # editing the URL never starts an analysis by itself.
+        if "data" in st.session_state:
+            st.caption(f"Loaded: {st.session_state['data_label']}")
+            if st.button("🔄 Reset Analysis", type="secondary",
+                         help="Unload the data and fetch a fresh copy on the next run."):
+                load_google_sheet.clear()
+                for key in ("data", "data_label", *ACTIVE_CONFIG_KEYS):
+                    st.session_state.pop(key, None)
+                st.rerun()
         else:
-            sheet_url = st.text_input("Sheet URL", value=get_default_sheet_url(),
-                                      label_visibility="collapsed")
+            data_source = st.radio(
+                "Source", ["📊 Google Sheets", "📤 Upload"],
+                horizontal=True, label_visibility="collapsed",
+            )
+            uploaded_file, sheet_url = None, ""
+            if data_source == "📤 Upload":
+                uploaded_file = st.file_uploader("CSV/Excel", type=["csv", "xlsx"], label_visibility="collapsed")
+            else:
+                sheet_url = st.text_input("Sheet URL", value=get_default_sheet_url(),
+                                          label_visibility="collapsed").strip()
 
-            # Show Run Analysis button only if no data loaded yet
-            if not has_data:
-                if st.button("🚀 Run Analysis", type="primary"):
-                    with st.spinner("Loading data and running analysis..."):
+            if st.button("🚀 Run Analysis", type="primary", disabled=not (uploaded_file or sheet_url)):
+                error = None
+                with st.spinner("Loading data..."):
+                    if uploaded_file:
+                        label = uploaded_file.name
+                        try:
+                            reader = pd.read_csv if label.lower().endswith(".csv") else pd.read_excel
+                            df = coerce_numeric_text(reader(uploaded_file))
+                        except Exception as e:  # any malformed file ends up here
+                            df, error = None, str(e)
+                    else:
+                        label = "Google Sheet"
                         df, error = load_google_sheet(sheet_url)
-                        if error:
-                            st.error(f"Failed: {error}")
-                            return
-                        # Store data and trigger engine run
-                        st.session_state.pop("engine", None)
-                        st.session_state.pop("engine_cache", None)
-                        st.session_state["data"] = df
-                        st.session_state["run_analysis"] = True
-                        st.rerun()
-
-            # Check if data already loaded and analysis complete
-            if "data" in st.session_state and "run_analysis" in st.session_state:
-                df = st.session_state["data"]
+                if error:
+                    st.error(f"Could not load the data: {error}")
+                else:
+                    st.session_state["data"] = df
+                    st.session_state["data_label"] = f"{label} ({len(df):,} rows)"
+                    st.rerun()
 
         st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
 
     # ── Landing page when no data loaded ──────────────────────────────────
+    df = st.session_state.get("data")
     if df is None:
         _render_header()
         _render_landing_page()
@@ -2826,118 +2411,56 @@ def main() -> None:
     with st.sidebar:
         st.markdown('<div class="sidebar-title">🧠 Model Configuration</div>', unsafe_allow_html=True)
 
-        default_target = "NIFTY50_PE" if "NIFTY50_PE" in numeric_cols else numeric_cols[0]
-        active_target_state = st.session_state.get("active_target", default_target)
-        if active_target_state not in numeric_cols:
-            active_target_state = numeric_cols[0]
+        # The active configuration is what the engine runs on. The widgets below only
+        # stage changes; nothing is recomputed until Apply copies them across.
+        active = _active_configuration(df, numeric_cols, all_cols)
 
         target_col = st.selectbox(
-            "Target Variable", numeric_cols,
-            index=numeric_cols.index(active_target_state),
+            "Target Variable", numeric_cols, index=numeric_cols.index(active["target"]),
         )
-
-        date_candidates = [c for c in all_cols if "date" in c.lower()]
-        default_date = date_candidates[0] if date_candidates else "None"
-        active_date_state = st.session_state.get("active_date_col", default_date)
-        if active_date_state not in ["None"] + all_cols:
-            active_date_state = "None"
-
-        date_col = st.selectbox(
-            "Date Column", ["None"] + all_cols,
-            index=(["None"] + all_cols).index(active_date_state),
-        )
+        date_options = ["None"] + all_cols
+        date_col = st.selectbox("Date Column", date_options, index=date_options.index(active["date"]))
 
         bench_options = ["None"] + [c for c in numeric_cols if c != target_col]
-        default_bench = DEFAULT_BENCHMARK if DEFAULT_BENCHMARK in bench_options else "None"
-        active_bench_state = st.session_state.get("active_benchmark", default_bench)
-        if active_bench_state not in bench_options:
-            active_bench_state = "None"
-
         benchmark_col = st.selectbox(
             "Benchmark Price Column", bench_options,
-            index=bench_options.index(active_bench_state),
+            index=bench_options.index(active["benchmark"]) if active["benchmark"] in bench_options else 0,
             help=("Index level used to score signals against forward RETURNS and buy-and-hold. "
                   "Without it, performance can only be measured as forward change in the target, "
                   "which does not establish that a signal says anything about the index."),
         )
 
         available = [c for c in numeric_cols if c not in (target_col, benchmark_col)]
-        valid_defaults = [p for p in DEFAULT_PREDICTORS if p in available]
-
-        if "active_features" not in st.session_state:
-            st.session_state["active_features"] = tuple(valid_defaults or available[:3])
-
         with st.expander("📊 Predictor Columns", expanded=False):
-            st.caption("Select predictors, then click Apply to recompute.")
-
-            staging_features = st.multiselect(
+            staged_features = st.multiselect(
                 "Predictor Columns", options=available,
-                default=[f for f in st.session_state["active_features"] if f in available],
+                default=[f for f in active["features"] if f in available],
                 label_visibility="collapsed",
                 help="These columns are used as predictors for walk-forward fair value regression.",
             )
+            st.caption(f"{len(staged_features)} of {len(available)} selected")
 
-            if not staging_features:
-                st.warning("⚠️ Select at least one predictor.")
-                staging_features = [f for f in st.session_state["active_features"] if f in available]
-                if not staging_features:
-                    staging_features = available[:3]
+        staged = {"target": target_col, "date": date_col, "benchmark": benchmark_col,
+                  "features": tuple(staged_features)}
+        changed = [name for name in ("target", "date", "benchmark") if staged[name] != active[name]]
+        if set(staged_features) != set(active["features"]):
+            changed.append("predictors")
 
-            staging_set = set(staging_features)
-            active_set = set(st.session_state["active_features"])
-            has_pred_changes = staging_set != active_set
-            has_other_changes = (
-                (target_col != active_target_state)
-                or (date_col != active_date_state)
-                or (benchmark_col != active_bench_state)
-            )
-            has_changes = has_pred_changes or has_other_changes
-
-            if has_pred_changes:
-                added = staging_set - active_set
-                removed = active_set - staging_set
-                parts = []
-                if added:
-                    parts.append(f"+{len(added)} added")
-                if removed:
-                    parts.append(f"−{len(removed)} removed")
-                st.caption(f"Pending: {', '.join(parts)}")
-            elif has_other_changes:
-                st.caption("Pending: Target / Date / Benchmark changes")
-
-            apply_clicked = st.button(
-                "✅ Apply Configuration" if has_changes else "No changes",
-                disabled=not has_changes,
-                type="primary" if has_changes else "secondary",
-            )
-
-            if apply_clicked and has_changes:
-                st.session_state["active_target"] = target_col
-                st.session_state["active_features"] = tuple(staging_features)
-                st.session_state["active_date_col"] = date_col
-                st.session_state["active_benchmark"] = benchmark_col
-                st.session_state.pop("engine", None)
-                st.session_state.pop("engine_cache", None)
-                st.rerun()
-
-            active_count = len(st.session_state["active_features"])
-            total_count = len(available)
-            if active_count != total_count:
-                st.info(f"Active: {active_count}/{total_count} predictors")
+        if not staged_features:
+            st.warning("⚠️ Select at least one predictor.")
+        elif changed:
+            st.caption(f"Pending: {', '.join(changed)}")
+        if st.button(
+            "✅ Apply Configuration" if changed else "No changes",
+            disabled=not (changed and staged_features),
+            type="primary" if changed else "secondary",
+        ):
+            for name, value in staged.items():
+                st.session_state[f"active_{name}"] = value
+            st.rerun()
 
         st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-        
-        # Show "Reset Analysis" button after analysis is complete
-        if "run_analysis" in st.session_state and st.session_state.get("run_analysis"):
-            if st.button("🔄 Reset Analysis", type="secondary"):
-                st.session_state.pop("data", None)
-                st.session_state.pop("engine", None)
-                st.session_state.pop("engine_cache", None)
-                st.session_state.pop("run_analysis", None)
-                st.rerun()
-        
-        st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-        
+
         # System Information Box (Collapsed by default)
         with st.expander("⚙️ System Information", expanded=False):
             st.markdown(f"""
@@ -2947,17 +2470,13 @@ def main() -> None:
                         <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.25rem;'>Version</div>
                         <div style='font-size: 0.8rem; color: var(--text-primary); font-weight: 600;'>{VERSION}</div>
                     </div>
-                    <div>
-                        <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.25rem;'>Status</div>
-                        <div style='font-size: 0.8rem; color: var(--success-green); font-weight: 600;'>● Production</div>
-                    </div>
                 </div>
                 <div style='margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-color);'>
                     <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.5rem;'>Core Components</div>
                     <div style='display: flex; flex-wrap: wrap; gap: 0.5rem;'>
                         <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(255,195,0,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(255,195,0,0.2);'>Walk-Forward</span>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(6,182,212,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(6,182,212,0.2);'>OU (Andrews MU)</span>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(255,195,0,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(255,195,0,0.2);'>DDM (MR Var)</span>
+                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(6,182,212,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(6,182,212,0.2);'>OU Half-Life</span>
+                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(255,195,0,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(255,195,0,0.2);'>Leaky Integrator</span>
                         <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(136,136,136,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(136,136,136,0.2);'>DFA Hurst</span>
                     </div>
                 </div>
@@ -2965,126 +2484,105 @@ def main() -> None:
                     <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.5rem;'>Configuration</div>
                     <div style='font-size: 0.75rem; color: var(--text-secondary); line-height: 1.6;'>
                         <div style='margin-bottom: 0.25rem;'><strong style='color: var(--text-muted);'>Lookbacks:</strong> {', '.join(f'{lb}D' for lb in LOOKBACK_WINDOWS)}</div>
-                        <div><strong style='color: var(--text-muted);'>Break Detection:</strong> <span style="color: var(--text-muted);">— not implemented</span></div>
                         <div><strong style='color: var(--text-muted);'>Stationarity Tests:</strong> {'<span style="color: var(--success-green);">● ADF / KPSS active</span>' if _HAS_STATSMODELS else '<span style="color: var(--warning-amber);">⚠ statsmodels missing</span>'}</div>
                     </div>
                 </div>
             </div>
             """, unsafe_allow_html=True)
 
-    # ── Resolve active configuration ──────────────────────────────────────
-    active_target = st.session_state.get("active_target", target_col)
-    active_features = list(st.session_state.get("active_features", staging_features))
-    active_date = st.session_state.get("active_date_col", date_col)
-    active_benchmark = st.session_state.get("active_benchmark", benchmark_col)
+    active_target, active_date = active["target"], active["date"]
+    active_features, active_benchmark = list(active["features"]), active["benchmark"]
 
     # ── Data staleness warning ────────────────────────────────────────────
     if active_date != "None" and active_date in df.columns:
-        try:
-            dates = parse_dates(df[active_date])
-            dup_mask = dates.notna() & dates.duplicated(keep="first")
-            if dup_mask.any():
-                dup_labels = df.loc[dup_mask, active_date].astype(str).unique().tolist()
-                shown = ", ".join(dup_labels[:5]) + (" …" if len(dup_labels) > 5 else "")
-                logger.warning("Duplicate Dates", f"{int(dup_mask.sum())} row(s) dropped: {shown}")
-                st.warning(
-                    f"⚠️ {int(dup_mask.sum())} row(s) in **{active_date}** repeat an earlier date "
-                    f"({shown}). Only the first row for each date is used; check the source data for a typo."
-                )
-            dates = dates.dropna()
-            if len(dates) > 0:
-                latest_date = dates.max().to_pydatetime()
-                if latest_date.tzinfo is not None:
-                    latest_date = latest_date.replace(tzinfo=None)
-                now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-                data_age = (now_utc - latest_date).days
-                if data_age > STALENESS_DAYS:
-                    st.markdown(f"""
-                    <div style="background: rgba(239,68,68,0.1); border: 1px solid {COLOR_RED}; border-radius: 10px;
-                                padding: 0.75rem 1.25rem; margin-bottom: 1rem; display: flex; align-items: center; gap: 12px;">
-                        <span style="font-size: 1.4rem;">⚠️</span>
-                        <div>
-                            <span style="color: {COLOR_RED}; font-weight: 700;">Stale Data</span>
-                            <span style="color: #888; font-size: 0.85rem;"> — Last data point is <b>{latest_date.strftime('%d %b %Y')}</b> ({data_age} days ago). Update your data source.</span>
-                        </div>
+        dates = parse_dates(df[active_date])
+        dup_mask = dates.notna() & dates.duplicated(keep="first")
+        if dup_mask.any():
+            dup_labels = df.loc[dup_mask, active_date].astype(str).unique().tolist()
+            shown = ", ".join(dup_labels[:5]) + (" …" if len(dup_labels) > 5 else "")
+            logger.warning("Duplicate Dates", f"{int(dup_mask.sum())} row(s) dropped: {shown}")
+            st.warning(
+                f"⚠️ {int(dup_mask.sum())} row(s) in **{active_date}** repeat an earlier date "
+                f"({shown}). Only the first row for each date is used; check the source data for a typo."
+            )
+        dates = dates.dropna()
+        if len(dates) > 0:
+            latest_date = dates.max().to_pydatetime()
+            if latest_date.tzinfo is not None:
+                latest_date = latest_date.replace(tzinfo=None)
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            data_age = (now_utc - latest_date).days
+            if data_age > STALENESS_DAYS:
+                st.markdown(f"""
+                <div style="background: rgba(239,68,68,0.1); border: 1px solid {COLOR_RED}; border-radius: 10px;
+                            padding: 0.75rem 1.25rem; margin-bottom: 1rem; display: flex; align-items: center; gap: 12px;">
+                    <span style="font-size: 1.4rem;">⚠️</span>
+                    <div>
+                        <span style="color: {COLOR_RED}; font-weight: 700;">Stale Data</span>
+                        <span style="color: #888; font-size: 0.85rem;"> — Last data point is <b>{latest_date.strftime('%d %b %Y')}</b> ({data_age} days ago). Update your data source.</span>
                     </div>
-                    """, unsafe_allow_html=True)
-        except Exception:
-            pass
+                </div>
+                """, unsafe_allow_html=True)
 
     # ── Clean & Fit Engine ────────────────────────────────────────────────
-    bench_requested = active_benchmark not in (None, "None") and active_benchmark in df.columns
-    clean_features = list(active_features) + ([active_benchmark] if bench_requested else [])
-    data = clean_data(df, active_target, clean_features, active_date if active_date != "None" else None)
+    has_benchmark = active_benchmark != "None"
+    data = clean_data(
+        df, active_target,
+        active_features + ([active_benchmark] if has_benchmark else []),
+        active_date if active_date != "None" else None,
+    )
 
     if len(data) < MIN_DATA_POINTS:
         st.error(f"Need {MIN_DATA_POINTS}+ data points for walk-forward analysis.")
-        return
-
-    active_features = [f for f in active_features if f in data.columns]
-    if not active_features:
-        st.error("No valid features found after data cleaning.")
         return
 
     circular = find_circular_predictors(data, active_target, active_features)
     if circular:
         listed = ", ".join(f"**{name}** (|r| = {corr:.3f})" for name, corr in circular)
         st.error(
-            f"Predictor(s) restate the target rather than explain it: {listed}. "
-            f"Fair value becomes an accounting identity, the OOS R² reads as model quality while "
-            f"measuring nothing, and the residual the whole signal rests on is rounding error. "
-            f"Deselect these in the sidebar.",
+            f"Analysis stopped: {listed} restates the target rather than explaining it. Fair value "
+            f"would equal the target by construction and the gap would be rounding error. "
+            f"Deselect it under Predictor Columns in the sidebar and press Apply.",
             icon="⛔",
         )
+        return
 
-    X = data[active_features].values
-    y = data[active_target].values
-    bench_values = (
-        data[active_benchmark].to_numpy(dtype=float)
-        if bench_requested and active_benchmark in data.columns
-        else None
+    X = data[active_features].to_numpy(dtype=float)
+    bench_values = data[active_benchmark].to_numpy(dtype=float) if has_benchmark else None
+    y, breaks = splice_definition_breaks(data[active_target].to_numpy(dtype=float), bench_values)
+    if breaks:
+        where = ", ".join(
+            data[active_date].iloc[i].strftime("%d %b %Y") if active_date != "None" else f"row {i}"
+            for i in breaks
+        )
+        st.info(
+            f"**{active_target}** jumped on {where} while **{active_benchmark}** did not, which points to a "
+            f"change in how it is calculated (NSE moved index PE to consolidated earnings on 31 Mar 2021). "
+            f"Earlier values are rescaled to the current basis so the jump is not read as cheapness.",
+            icon="ℹ️",
+        )
+
+    # ── Run the engine, or attach to a run already in progress ────────────
+    job = get_job_registry().submit(
+        analysis_key(active_features, X, y, bench_values),
+        lambda report: FairValueEngine().fit(
+            X, y, feature_names=active_features, progress_callback=report, benchmark=bench_values,
+        ),
     )
+    if not job.future.done():
+        progress_bar = st.progress(0.0)
+        while not job.future.done():
+            fraction, text = job.progress
+            progress_bar.progress(fraction, text=text)
+            time.sleep(0.2)
+        progress_bar.empty()
+    if job.future.exception() is not None:
+        logger.error("Engine", repr(job.future.exception()))
+        st.error(f"The analysis failed: {job.future.exception()}")
+        return
 
-    if active_date != "None" and active_date in data.columns:
-        latest_sig = str(data[active_date].max())
-    else:
-        latest_sig = str(pd.util.hash_pandas_object(data).sum())
-    cache_key = (f"{active_target}|{active_benchmark}|{'|'.join(sorted(active_features))}"
-                 f"|{len(data)}|{latest_sig}")
-
-    if st.session_state.get("engine_cache") != cache_key:
-        # Cache miss — run engine
-        logging.info(f"\n{'='*60}")
-        logging.info(f"AARAMBH v{VERSION} — Processing Data")
-        logging.info(f"{'='*60}")
-        logging.info(f"  Target: {active_target}")
-        logging.info(f"  Features: {len(active_features)} predictors")
-        logging.info(f"  Samples: {len(data)} observations")
-        logging.info(f"  → Running walk-forward engine...\n")
-
-        with st.spinner("Preparing walk-forward engine..."):
-            if "engine" in st.session_state:
-                del st.session_state["engine"]
-            progress_bar = st.progress(0, text="Initializing engine...")
-
-            engine = FairValueEngine()
-            engine.fit(X, y, feature_names=active_features,
-                       progress_callback=progress_bar.progress, benchmark=bench_values)
-
-            st.session_state["engine"] = engine
-            st.session_state["engine_cache"] = cache_key
-            progress_bar.empty()
-
-        logging.info(f"  ✓ Engine ready and cached\n")
-    else:
-        # Cache hit — skip engine run
-        logging.info(f"\n{'='*60}")
-        logging.info(f"AARAMBH v{VERSION} — Using Cached Results")
-        logging.info(f"{'='*60}")
-        logging.info(f"  Configuration: {cache_key[:60]}...")
-        logging.info(f"  ✓ Loading from cache\n")
-
-    engine: FairValueEngine = st.session_state["engine"]
+    engine: FairValueEngine = job.future.result()
+    performance = engine.get_signal_performance()
     signal = engine.get_current_signal()
     model_stats = engine.get_model_stats()
     regime_stats = engine.get_regime_stats()
@@ -3096,7 +2594,7 @@ def main() -> None:
         ts["Date"] = np.arange(len(ts))
 
     # ── Primary Signal (Above Tabs, Always Visible) ───────────────────────
-    _render_primary_signal(signal, model_stats, regime_stats, ts)
+    _render_primary_signal(signal, performance)
 
     # ── Timeframe Filter (Swing-style button row) ─────────────────────────
     # Initialize session state for timeframe selection
@@ -3163,13 +2661,13 @@ def main() -> None:
     ])
 
     with tab_dashboard:
-        _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target)
+        _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target, performance)
 
     with tab_breadth:
         _render_tab_breadth(ts_filtered, x_axis, x_title)
 
     with tab_ml:
-        _render_tab_ml_diagnostics(engine, ts_filtered, x_axis, x_title, signal, model_stats)
+        _render_tab_ml_diagnostics(engine, ts, signal, performance)
 
     with tab_data:
         _render_tab_data(ts_filtered, ts, active_target)

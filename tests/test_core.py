@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-os.environ.setdefault("GOOGLE_SHEET_URL", "")
+os.environ["GOOGLE_SHEET_URL"] = ""
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import correl  # noqa: E402
@@ -189,43 +189,90 @@ class TestDriftDiffusionFilter:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Significance testing — overlapping windows need HAC standard errors
+# Signal statistics — the test must respect clustering and be honest under the null
 # ══════════════════════════════════════════════════════════════════════════════
 
-class TestSignificance:
-    def test_hac_penalises_overlap(self):
-        """Overlapping samples must yield a smaller |t| than the iid assumption."""
+def _persistent_signal(rng, n, share=0.16):
+    x = np.zeros(n)
+    for i in range(1, n):
+        x[i] = 0.97 * x[i - 1] + rng.standard_normal()
+    return x < np.quantile(x, share)
+
+
+class TestSignalEdge:
+    def test_false_positive_rate_is_controlled(self):
+        """Uninformative clustered signals must look significant about 5% of the time."""
         rng = np.random.default_rng(5)
-        raw = rng.standard_normal(2000) + 0.1
-        overlapped = pd.Series(raw).rolling(20).sum().dropna().to_numpy()
+        hits = 0
+        for _ in range(200):
+            fwd = pd.Series(rng.standard_normal(1520)).rolling(20).sum().dropna().to_numpy()
+            hits += correl.signal_edge(fwd, _persistent_signal(rng, len(fwd)), 20)["p_value"] < 0.05
+        assert hits / 200 < 0.10
 
-        naive = correl._compute_significance(list(overlapped), overlap=1)
-        hac = correl._compute_significance(list(overlapped), overlap=20)
+    def test_finds_a_planted_edge(self):
+        rng = np.random.default_rng(6)
+        on = _persistent_signal(rng, 3000)
+        fwd = rng.standard_normal(3000) + 1.0 * on
+        result = correl.signal_edge(fwd, on, 5)
+        assert result["p_value"] < 0.01
+        assert result["excess"] == pytest.approx(fwd[on].mean() - fwd.mean())
 
-        assert abs(hac["t_stat"]) < abs(naive["t_stat"]), (
-            f"HAC t={hac['t_stat']:.2f} not below naive t={naive['t_stat']:.2f}"
-        )
-        assert hac["p_value"] > naive["p_value"]
-
-    def test_mean_unchanged_by_correction(self):
-        vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
-        a = correl._compute_significance(vals, overlap=1)
-        b = correl._compute_significance(vals, overlap=4)
-        assert a["mean"] == pytest.approx(b["mean"])
+    def test_clustered_days_are_one_episode(self):
+        on = np.zeros(500, dtype=bool)
+        on[100:140] = on[145:150] = on[300:310] = True
+        result = correl.signal_edge(np.random.default_rng(0).standard_normal(500), on, 10)
+        assert (result["count"], result["episodes"]) == (55, 2)
+        assert result["p_value"] == 1.0, "two episodes cannot support a claim"
 
     def test_degenerate_inputs(self):
-        assert correl._compute_significance([], overlap=5)["p_value"] == 1.0
-        assert correl._compute_significance([1.0, 2.0], overlap=5)["p_value"] == 1.0
-        const = correl._compute_significance([3.0] * 50, overlap=5)
-        assert const["p_value"] == 0.0
+        assert correl.signal_edge(np.array([]), np.array([]), 5)["p_value"] == 1.0
+        assert correl.signal_edge(np.full(50, np.nan), np.ones(50), 5)["count"] == 0
+        assert correl.signal_edge(np.ones(50), np.zeros(50), 5)["excess"] == 0.0
 
-    def test_p_value_in_range(self):
-        rng = np.random.default_rng(6)
-        for _ in range(20):
-            vals = list(rng.standard_normal(200) * 5)
-            out = correl._compute_significance(vals, overlap=20)
-            assert 0.0 <= out["p_value"] <= 1.0
-            assert np.isfinite(out["t_stat"])
+    def test_holm(self):
+        assert correl.holm_adjust([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+        assert correl.holm_adjust([0.9, 0.8]) == pytest.approx([1.0, 1.0])
+
+    def test_one_classification_everywhere(self):
+        expected = {-61: ("BUY", "STRONG", "STRONGLY OVERSOLD"), -41: ("BUY", "MODERATE", "OVERSOLD"),
+                    -21: ("BUY", "WEAK", "OVERSOLD"), 20: ("HOLD", "NEUTRAL", "NEUTRAL"),
+                    21: ("SELL", "WEAK", "OVERBOUGHT"), 61: ("SELL", "STRONG", "STRONGLY OVERBOUGHT")}
+        for score, answer in expected.items():
+            assert correl.classify_conviction(score) == answer
+        assert correl.classify_conviction(float("nan"))[0] == "HOLD"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Residual dynamics — half-life and Hurst
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _ar1(rng, a, n):
+    x = np.zeros(n + 200)
+    for i in range(1, n + 200):
+        x[i] = a * x[i - 1] + rng.standard_normal()
+    return x[200:]
+
+
+class TestResidualDynamics:
+    @pytest.mark.parametrize("a", [0.7, 0.9, 0.97])
+    def test_ar1_bias_is_removed_not_doubled(self, a):
+        """OLS underestimates persistence; the correction must push it back up."""
+        rng = np.random.default_rng(1)
+        est = np.mean([np.exp(-correl.ornstein_uhlenbeck_estimate(_ar1(rng, a, 250))[0]) for _ in range(200)])
+        assert est == pytest.approx(a, abs=0.01)
+
+    def test_mean_and_volatility_recovered(self):
+        rng = np.random.default_rng(2)
+        theta, mu, sigma = correl.ornstein_uhlenbeck_estimate(5 + _ar1(rng, 0.9, 20000))
+        assert mu == pytest.approx(5, abs=0.3)
+        assert sigma / np.sqrt(2 * theta) == pytest.approx(1 / np.sqrt(1 - 0.81), rel=0.05)
+
+    def test_hurst_separates_reverting_from_random_walk(self):
+        rng = np.random.default_rng(3)
+        assert correl.hurst_dfa(_ar1(rng, 0.7, 4000)) < 0.2
+        assert correl.hurst_dfa(np.cumsum(rng.standard_normal(8000))) == pytest.approx(0.5, abs=0.1)
+        trending = np.cumsum(_ar1(rng, 0.995, 4000))
+        assert correl.hurst_dfa(trending) > 0.7
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -245,12 +292,6 @@ class TestDependencyGuards:
         except ImportError:
             available = False
         assert correl._HAS_STATSMODELS == available
-
-    def test_break_detection_reports_unimplemented(self):
-        assert correl._HAS_BREAK_TEST is False
-        rng = np.random.default_rng(7)
-        series = np.concatenate([rng.standard_normal(200), rng.standard_normal(200) + 10])
-        assert correl.detect_structural_breaks(series) == []
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -313,16 +354,19 @@ def synthetic_panel() -> pd.DataFrame:
     })
 
 
+def _fit_synthetic(panel, features=("IN10Y", "IN02Y", "AD_RATIO"), progress=None):
+    features = list(features)
+    return correl.FairValueEngine().fit(
+        panel[features].to_numpy(dtype=float), panel["NIFTY50_PE"].to_numpy(dtype=float),
+        feature_names=features, progress_callback=progress,
+    )
+
+
 class TestEngineEndToEnd:
     @pytest.fixture(scope="class")
     @staticmethod
     def fitted(synthetic_panel):
-        features = ["IN10Y", "IN02Y", "AD_RATIO"]
-        X = synthetic_panel[features].to_numpy(dtype=float)
-        y = synthetic_panel["NIFTY50_PE"].to_numpy(dtype=float)
-        engine = correl.FairValueEngine()
-        engine.fit(X, y, feature_names=features)
-        return engine
+        return _fit_synthetic(synthetic_panel)
 
     def test_produces_expected_columns(self, fitted):
         required = {
@@ -363,27 +407,47 @@ class TestEngineEndToEnd:
 
     @pytest.mark.skipif(not correl._HAS_STATSMODELS, reason="statsmodels unavailable")
     def test_stationarity_tests_actually_run(self, fitted):
-        """ADF must produce a real p-value, not the 1.0 fallback.
+        """While adfuller shared a try block with a dead import it never ran."""
+        assert 0.0 <= fitted.ou_params["adf_pvalue"] < 0.05
+        assert np.isfinite(fitted.ou_params["kpss_pvalue"])
 
-        While adfuller shared a try block with the dead Bai-Perron import,
-        adf_pvalue was always 1.0, which in turn pinned Hurst to exactly 0.5.
-        """
-        adf_p = fitted.ou_params.get("adf_pvalue", 1.0)
-        assert adf_p < 1.0, "ADF p-value is the hardcoded fallback"
-
-    @pytest.mark.skipif(not correl._HAS_STATSMODELS, reason="statsmodels unavailable")
     def test_hurst_is_computed_not_defaulted(self, fitted):
-        """On a stationary mean-reverting residual, DFA Hurst must be measured."""
-        assert fitted.ou_params.get("adf_pvalue", 1.0) < 0.05
-        assert fitted.hurst != 0.5, "Hurst still pinned to the 0.5 default"
-        assert 0.0 < fitted.hurst < 1.0
+        assert 0.0 <= fitted.hurst < 0.45
 
-    def test_signal_performance_uses_hac(self, fitted):
+    def test_deterministic(self, fitted, synthetic_panel):
+        """Two runs on the same data must agree exactly."""
+        again = _fit_synthetic(synthetic_panel)
+        pd.testing.assert_frame_equal(fitted.ts_data, again.ts_data)
+
+    def test_new_data_never_rewrites_the_past(self, fitted, synthetic_panel):
+        """Every column except forward outcomes must be fixed once published."""
+        shorter = _fit_synthetic(synthetic_panel.iloc[:743]).ts_data
+        cols = [c for c in shorter.columns if not c.startswith("Fwd")]
+        pd.testing.assert_frame_equal(shorter[cols], fitted.ts_data[cols].iloc[:743])
+
+    def test_late_starting_predictor_joins_without_backfill(self, synthetic_panel):
+        """A series that starts mid-sample cannot influence anything before it starts."""
+        late = synthetic_panel.assign(LATE=np.nan)
+        late.loc[300:, "LATE"] = np.sin(np.arange(600) / 25)
+        with_late = _fit_synthetic(late, ["IN10Y", "IN02Y", "AD_RATIO", "LATE"])
+        without = _fit_synthetic(late)
+        np.testing.assert_array_equal(with_late.predictions[:300], without.predictions[:300])
+        assert "LATE" in with_late.latest_feature_impacts
+        assert np.isfinite(with_late.predictions[correl.MIN_TRAIN_SIZE:]).all()
+
+    def test_progress_never_goes_backwards(self, synthetic_panel):
+        seen = []
+        _fit_synthetic(synthetic_panel.iloc[:200], progress=lambda f, _t: seen.append(f))
+        assert seen == sorted(seen) and seen[-1] == 1.0
+
+    def test_performance_is_scored_with_the_live_rule(self, fitted):
         perf = fitted.get_signal_performance()
-        for period in (5, 10, 20):
-            assert period in perf
-            assert 0.0 <= perf[period]["buy_p_value"] <= 1.0
-            assert 0.0 <= perf[period]["sell_p_value"] <= 1.0
+        score = fitted.ts_data["ConvictionBounded"].to_numpy()[correl.PERFORMANCE_BURN_IN:]
+        live = np.array([correl.classify_conviction(s)[0] for s in score])
+        for h in correl.FORWARD_HORIZONS:
+            assert perf[h]["buy"]["count"] == (live[: -(h + 1)] == "BUY").sum()
+            assert perf[h]["sell"]["count"] == (live[: -(h + 1)] == "SELL").sum()
+            assert perf[h]["simple"]["count"] > 0
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -414,8 +478,7 @@ class TestCircularPredictors:
     def test_allows_shared_price_term(self, frame):
         """PB shares price with PE but is not a restatement of it.
 
-        Measured on the real 2006-2026 sheet, corr(PE, PB) = 0.28. Flagging it
-        would discard a predictor that demonstrably improves the signal.
+        Measured on the real 2006-2026 sheet, corr(PE, PB) = 0.28.
         """
         flagged = dict(correl.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
         assert "PB" not in flagged
@@ -481,26 +544,37 @@ class TestBenchmarkPerformance:
     def test_excess_is_return_minus_buy_and_hold(self, panel_with_benchmark):
         """The headline number must be excess, not the drift-inflated raw return."""
         perf = self._fit(panel_with_benchmark, True).get_signal_performance()
-        for h in (5, 10, 20):
+        for h in correl.FORWARD_HORIZONS:
             p = perf[h]
-            if p["buy_count"] > 0:
-                assert p["buy_excess"] == pytest.approx(p["buy_avg"] - p["bench_avg"], abs=1e-9)
-            if p["sell_count"] > 0:
-                assert p["sell_excess"] == pytest.approx(-(p["sell_avg"] - p["bench_avg"]), abs=1e-9)
+            assert p["buy"]["count"] and p["sell"]["count"]
+            assert p["buy"]["excess"] == pytest.approx(p["buy"]["avg"] - p["bench_avg"], abs=1e-9)
+            assert p["sell"]["excess"] == pytest.approx(p["bench_avg"] - p["sell"]["avg"], abs=1e-9)
 
-    def test_drift_alone_yields_no_excess(self, panel_with_benchmark):
-        """On an index whose drift is independent of the signal, excess ~ 0.
+    def test_drift_alone_rarely_reads_as_evidence(self, panel_with_benchmark):
+        """The whole table, under the null: one signal against 200 unrelated drifting indices.
 
-        Raw returns are positive here by construction; a performance table
-        reporting those would imply an edge that does not exist.
+        Any single index can look significant by luck, so measure how often it does.
+        The Holm-adjusted table should raise a false alarm about 5% of the time.
         """
-        perf = self._fit(panel_with_benchmark, True).get_signal_performance()
-        assert perf[20]["bench_avg"] > 0, "fixture should have upward drift"
-        for h in (5, 10, 20):
-            if perf[h]["buy_count"] > 20:
-                assert perf[h]["buy_p_value"] > 0.01, (
-                    f"spurious edge at {h}d: p = {perf[h]['buy_p_value']:.4f}"
-                )
+        score = self._fit(panel_with_benchmark, False).ts_data["ConvictionBounded"].to_numpy()[80:]
+        n, rng, alarms = len(score), np.random.default_rng(0), 0
+        for _ in range(200):
+            price = np.exp(np.cumsum(rng.standard_normal(n) * 0.008 + 0.0004))
+            p_values = []
+            for h in correl.FORWARD_HORIZONS:
+                fwd = np.full(n, np.nan)
+                fwd[: n - h - 1] = price[1 + h:] / price[1:-h] - 1
+                for on in (score < -correl.CONVICTION_WEAK, score > correl.CONVICTION_WEAK):
+                    p_values.append(correl.signal_edge(fwd, on, h)["p_value"])
+            alarms += min(correl.holm_adjust(p_values)) < 0.05
+        assert alarms / 200 <= 0.11
+
+    def test_returns_start_the_day_after_the_signal(self, panel_with_benchmark):
+        """Today's close is needed to compute the signal, so it cannot be the entry price."""
+        ts = self._fit(panel_with_benchmark, True).ts_data
+        price = panel_with_benchmark["NIFTY"].to_numpy()
+        assert ts["FwdRet_5"].iloc[100] == pytest.approx((price[106] / price[101] - 1) * 100)
+        assert ts["FwdRet_5"].iloc[-6:].isna().all() and np.isfinite(ts["FwdRet_5"].iloc[-7])
 
     def test_benchmark_length_mismatch_ignored(self, panel_with_benchmark):
         feats = ["IN10Y", "AD_RATIO"]
@@ -513,3 +587,41 @@ class TestBenchmarkPerformance:
         )
         assert "FwdRet_5" not in engine.ts_data.columns
         assert engine.get_signal_performance()[5]["basis"] == "target change"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Cleaning and splicing
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestCleaning:
+    def test_gaps_fill_forwards_only(self):
+        df = pd.DataFrame({"PE": [1.0, np.nan, 3.0, 4.0], "Y": [np.nan, np.nan, 7.0, np.nan]})
+        out = correl.clean_data(df, "PE", ["Y"])
+        assert out["PE"].tolist() == [1.0, 1.0, 3.0, 4.0]
+        assert out["Y"].isna().tolist() == [True, True, False, False]
+
+    def test_percent_and_thousands_text_becomes_numeric(self):
+        df = pd.DataFrame({"EY": ["4.86%", "-2.1%", None], "P": ["25,280.4", "1", ""],
+                           "NOTE": ["a", "b", "3"], "DATE": ["01/02/2024", "02/02/2024", "03/02/2024"]})
+        out = correl.coerce_numeric_text(df)
+        assert out["EY"].iloc[:2].tolist() == [4.86, -2.1]
+        assert out["P"].iloc[0] == 25280.4
+        assert out["NOTE"].tolist() == ["a", "b", "3"] and out["DATE"].iloc[0] == "01/02/2024"
+
+    def test_definition_break_is_spliced(self):
+        rng = np.random.default_rng(8)
+        steps = rng.standard_normal(400) * 0.01
+        price = 100 * np.exp(np.cumsum(steps))
+        pe = price / 5
+        pe[250:] *= 0.82
+        adjusted, breaks = correl.splice_definition_breaks(pe, price)
+        assert breaks == [250]
+        np.testing.assert_allclose(adjusted[250:], pe[250:])
+        np.testing.assert_allclose(adjusted / price, adjusted[-1] / price[-1])
+
+    def test_no_splice_without_a_shared_price(self):
+        rng = np.random.default_rng(9)
+        price = 100 * np.exp(np.cumsum(rng.standard_normal(400) * 0.01))
+        unrelated = np.exp(rng.standard_normal(400))  # jumps constantly, not a price ratio
+        assert correl.splice_definition_breaks(unrelated, price)[1] == []
+        assert correl.splice_definition_breaks(price, None)[1] == []

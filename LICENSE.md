@@ -1,7 +1,7 @@
 # LICENSE
 
 **AARAMBH (आरंभ) — Fair Value Breadth**
-**Version 3.4.0**
+**Version 3.5.0**
 
 ---
 
@@ -74,6 +74,7 @@ For licensing inquiries or permissions, contact:
 
 | Version | Date | Status |
 |---------|------|--------|
+| 3.5.0 | 2026-12-24 | Second audit: single analysis run per configuration, look-ahead removed, calibrated significance tests |
 | 3.2.3 | 2026-04-06 | Production cleanup, dead code removal, security hardening |
 | 3.3.0 | 2026-12-24 | Signal calibration fixes, restored diagnostics, first test suite |
 | 3.4.0 | 2026-12-24 | Return-based validation vs buy-and-hold, circularity guard, startup crash fix |

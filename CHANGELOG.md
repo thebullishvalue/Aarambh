@@ -13,6 +13,77 @@ _Nothing yet._
 
 ---
 
+## [3.5.0] - 2026-12-24 — Second Audit
+
+A full second pass over the code, the statistics and the claims, including those
+made in 3.3.0 and 3.4.0. Several of the latter were wrong and are withdrawn below.
+
+### Fixed — analysis running twice, progress bar resetting
+
+One analysis could start the engine three times. Reproduced in a browser, with
+three separate causes:
+
+- **Uploading a file started a run by itself**, and pressing Run Analysis then
+  started another. Data now enters only through Run Analysis.
+- **Changing the target, date or benchmark started a run at once**, and Apply then
+  started another. Nothing recomputes until Apply.
+- **Any click, refresh or reconnect during a run restarted it from zero.** Runs now
+  live in a background worker keyed by their inputs. Every page asking for the same
+  analysis attaches to the same run, and finished results are reused.
+
+### Fixed — wrong results
+
+- **Look-ahead: missing early values were filled from the future.** `INIRYY` starts in
+  June 2013, so 1,738 rows used a 2013 value; the yields filled 394 rows. Gaps now
+  fill forwards only, and a late series joins when it has enough history.
+- **Results changed on every run** because ElasticNet used unseeded random selection.
+- **Half-life bias correction had the wrong sign**, doubling the bias it should remove.
+  Displayed half-life was 2 days; it is 9 for the past year and 19 over full history.
+- **Hurst was computed on levels**, where any stationary series reads about 0.5. It now
+  uses increments, and reads 0.32 on the default data.
+- **Ensemble weights were in-sample.** They now use each model's past out-of-sample errors.
+- **NSE's March 2021 change to consolidated earnings** was read as cheapness and gave
+  weeks of false BUY signals. History is now rescaled across such breaks.
+- **The past could change when data was added**, because the refit interval depended on
+  sample length. It is now fixed at 5 rows.
+- The track record used a stricter rule than the live signal (±40 unbounded against ±20
+  bounded), and assumed entry at the close that produces the signal. Both corrected.
+- The OU projection band left out random variation; it is now the full 95% range.
+- `4.86%`-style text columns, including `NIFTY50_EY`, were unusable and are now read.
+- Reset kept serving the cached sheet for up to an hour. It now fetches a fresh copy.
+- The circular-predictor guard only warned, though documented as blocking. It now blocks.
+- The devcontainer launched a file that does not exist (`aarambh.py`).
+
+### Changed
+
+- **Significance is tested against placebos** with the same clustering as the real
+  signal, with Holm's correction across the six tests.
+- **A model-free rule is shown beside the model** in the track record.
+- Signal text quotes the measured track record instead of saying history "suggests a
+  buying opportunity". "Confidence" is now "Lookback Agreement", which is what it measured.
+- Feature impacts cover all four models and every refit, not one model at the last refit.
+- Apply sits outside the collapsed predictor panel. Dark theme set; the selected
+  timeframe is highlighted; charts no longer overflow their cards.
+
+### Removed
+
+- `detect_structural_breaks()`, which never did anything, and the "Production" status
+  label, which was hardcoded.
+
+### Withdrawn from 3.3.0 and 3.4.0
+
+- **"BUY has a real edge (p = 0.047), significant in three sub-periods and surviving a
+  drawdown-matched control (p = 0.018)."** Not supported. With one-day-later entry,
+  clustering respected and six tests allowed for, the best adjusted p is 0.29, no
+  sub-period is significant alone, and a rule with no model does equally well.
+- **"PB and DY restored on measured evidence."** The difference is not significant
+  (p = 0.34). They remain the default as the source sheet's choice.
+- **"`NIFTY50_EY` is empty."** It holds percentages as text.
+- **The README conviction formula "correction" to 1.5×** was itself an error. The original
+  0.5× was right, because the breadth shares already count extremes once.
+
+---
+
 ## [3.4.0] - 2026-12-24 — Return-Based Validation
 
 Closes the largest gap left open by v3.3.0. Signals are now measured against what
