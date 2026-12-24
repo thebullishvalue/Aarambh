@@ -384,3 +384,132 @@ class TestEngineEndToEnd:
             assert period in perf
             assert 0.0 <= perf[period]["buy_p_value"] <= 1.0
             assert 0.0 <= perf[period]["sell_p_value"] <= 1.0
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Circularity guard — catch a predictor that restates the target
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestCircularPredictors:
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def frame() -> pd.DataFrame:
+        rng = np.random.default_rng(21)
+        n = 600
+        pe = 20 + np.cumsum(rng.standard_normal(n) * 0.1)
+        roe = 0.13 + np.cumsum(rng.standard_normal(n) * 0.0015)  # drifts like the real thing
+        return pd.DataFrame({
+            "PE": pe,
+            "EY": 100.0 / pe,                      # exact identity: 1/target
+            "PB": pe * roe,                        # shares a price term, not an identity
+            "YIELD": 6 + rng.standard_normal(n) * 0.3,
+        })
+
+    def test_flags_exact_reciprocal(self, frame):
+        """An earnings-yield column against a PE target is exactly 1/PE."""
+        flagged = dict(correl.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
+        assert "EY" in flagged
+        assert flagged["EY"] > 0.99
+
+    def test_allows_shared_price_term(self, frame):
+        """PB shares price with PE but is not a restatement of it.
+
+        Measured on the real 2006-2026 sheet, corr(PE, PB) = 0.28. Flagging it
+        would discard a predictor that demonstrably improves the signal.
+        """
+        flagged = dict(correl.find_circular_predictors(frame, "PE", ["EY", "PB", "YIELD"]))
+        assert "PB" not in flagged
+        assert "YIELD" not in flagged
+
+    def test_handles_missing_and_short_columns(self, frame):
+        assert correl.find_circular_predictors(frame, "NOPE", ["PB"]) == []
+        assert correl.find_circular_predictors(frame, "PE", ["ABSENT"]) == []
+        assert correl.find_circular_predictors(frame.head(5), "PE", ["EY"]) == []
+
+    def test_target_never_flags_itself(self, frame):
+        assert correl.find_circular_predictors(frame, "PE", ["PE"]) == []
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Benchmark returns — signals must be scored against buy-and-hold
+# ══════════════════════════════════════════════════════════════════════════════
+
+@pytest.fixture(scope="module")
+def panel_with_benchmark() -> pd.DataFrame:
+    rng = np.random.default_rng(31)
+    n = 900
+    y10 = 6.0 + np.cumsum(rng.standard_normal(n) * 0.02)
+    ad = 1.0 + rng.standard_normal(n) * 0.15
+    mis = np.zeros(n)
+    for i in range(1, n):
+        mis[i] = 0.93 * mis[i - 1] + rng.standard_normal() * 0.6
+    pe = 20.0 - 1.2 * (y10 - 6.0) + 0.8 * (ad - 1.0) + mis
+    # Index with upward drift, so raw returns are positive regardless of signal
+    index = 10000 * np.exp(np.cumsum(rng.standard_normal(n) * 0.008 + 0.0004))
+    return pd.DataFrame({"NIFTY50_PE": pe, "IN10Y": y10, "AD_RATIO": ad, "NIFTY": index})
+
+
+class TestBenchmarkPerformance:
+    @staticmethod
+    def _fit(panel, with_benchmark: bool):
+        feats = ["IN10Y", "AD_RATIO"]
+        engine = correl.FairValueEngine()
+        engine.fit(
+            panel[feats].to_numpy(float),
+            panel["NIFTY50_PE"].to_numpy(float),
+            feature_names=feats,
+            benchmark=panel["NIFTY"].to_numpy(float) if with_benchmark else None,
+        )
+        return engine
+
+    def test_benchmark_produces_return_columns(self, panel_with_benchmark):
+        eng = self._fit(panel_with_benchmark, True)
+        for h in (5, 10, 20):
+            assert f"FwdRet_{h}" in eng.ts_data.columns
+            assert f"FwdChg_{h}" in eng.ts_data.columns
+
+    def test_no_benchmark_falls_back_and_says_so(self, panel_with_benchmark):
+        eng = self._fit(panel_with_benchmark, False)
+        assert "FwdRet_5" not in eng.ts_data.columns
+        perf = eng.get_signal_performance()
+        assert perf[5]["basis"] == "target change"
+
+    def test_basis_reported_when_benchmark_present(self, panel_with_benchmark):
+        perf = self._fit(panel_with_benchmark, True).get_signal_performance()
+        assert perf[5]["basis"] == "benchmark return"
+
+    def test_excess_is_return_minus_buy_and_hold(self, panel_with_benchmark):
+        """The headline number must be excess, not the drift-inflated raw return."""
+        perf = self._fit(panel_with_benchmark, True).get_signal_performance()
+        for h in (5, 10, 20):
+            p = perf[h]
+            if p["buy_count"] > 0:
+                assert p["buy_excess"] == pytest.approx(p["buy_avg"] - p["bench_avg"], abs=1e-9)
+            if p["sell_count"] > 0:
+                assert p["sell_excess"] == pytest.approx(-(p["sell_avg"] - p["bench_avg"]), abs=1e-9)
+
+    def test_drift_alone_yields_no_excess(self, panel_with_benchmark):
+        """On an index whose drift is independent of the signal, excess ~ 0.
+
+        Raw returns are positive here by construction; a performance table
+        reporting those would imply an edge that does not exist.
+        """
+        perf = self._fit(panel_with_benchmark, True).get_signal_performance()
+        assert perf[20]["bench_avg"] > 0, "fixture should have upward drift"
+        for h in (5, 10, 20):
+            if perf[h]["buy_count"] > 20:
+                assert perf[h]["buy_p_value"] > 0.01, (
+                    f"spurious edge at {h}d: p = {perf[h]['buy_p_value']:.4f}"
+                )
+
+    def test_benchmark_length_mismatch_ignored(self, panel_with_benchmark):
+        feats = ["IN10Y", "AD_RATIO"]
+        engine = correl.FairValueEngine()
+        engine.fit(
+            panel_with_benchmark[feats].to_numpy(float),
+            panel_with_benchmark["NIFTY50_PE"].to_numpy(float),
+            feature_names=feats,
+            benchmark=np.arange(10, dtype=float),
+        )
+        assert "FwdRet_5" not in engine.ts_data.columns
+        assert engine.get_signal_performance()[5]["basis"] == "target change"

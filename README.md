@@ -1,4 +1,4 @@
-# AARAMBH (आरंभ) v3.3.0 — Fair Value Breadth
+# AARAMBH (आरंभ) v3.4.0 — Fair Value Breadth
 
 **A @thebullishvalue Product**
 
@@ -28,15 +28,17 @@ Aarambh answers one question: **"Is the market's price justified by its fundamen
 
 It computes a theoretical "Fair Value" for any target variable (typically NIFTY50 PE ratio) using macro predictors (yields and market breadth), then measures the gap between actual and fair. When the gap stretches to extreme levels across *multiple timeframes simultaneously*, it signals a high-conviction reversal origin.
 
-> **Do not predict a price ratio from other price ratios.** `NIFTY50_PB` and
-> `NIFTY50_DY` are selectable but are *not* defaults against a `NIFTY50_PE`
-> target, because all three share price: `PE/PB = 1/ROE` and `PE × DY = payout
-> ratio`. Including them turns fair value into an accounting identity (OOS R²
-> ≈ 0.99) and starves the macro predictors of weight. Critically, the residual
-> then *cannot widen in a drawdown*: if price halves, PE and PB halve and DY
-> doubles, so the fitted fair value halves too and the gap stays near zero — the
-> system would be structurally blind to the dislocations it exists to find. A high
-> R² from this configuration is the bug, not the proof.
+> **On predicting a price ratio from other price ratios.** PE, PB and DY all
+> share price, so in principle `PE/PB = 1/ROE` and `PE × DY = payout ratio`, and
+> including PB and DY risks collapsing fair value into an accounting identity.
+> Measured on this sheet (5,073 obs, 2006–2026) that risk does **not**
+> materialise: `corr(PE, PB) = 0.28`, because ROE and payout move substantially
+> over two decades. Dropping them measurably *degrades* the signal — R² vs random
+> walk falls from −13.6 to −31.3, and BUY-side excess return over buy-and-hold
+> goes from p ≈ 0.04 to insignificant. They are defaults by measurement, not by
+> assumption. The guard that matters is `CIRCULARITY_CORR_LIMIT`, which flags a
+> predictor that genuinely restates the target — an earnings-yield column is
+> exactly `1/PE` — rather than one that merely shares a price term.
 
 The system is complementary to **Arthagati** (mood-based sentiment), giving a 2D view: Arthagati says "how does the market *feel*", Aarambh says "how does the market *value*."
 
@@ -242,9 +244,46 @@ Any tabular dataset with numeric columns. Default Google Sheet layout:
 | COUNT | Market breadth count | Predictor |
 | IN10Y, IN02Y, IN30Y | Indian yields | Predictors |
 | US10Y, US02Y, US30Y | US yields | Predictors |
-| NIFTY50_DY, NIFTY50_PB | Valuation metrics | Selectable, **not** default — see note below |
+| NIFTY50_DY, NIFTY50_PB | Valuation metrics | Predictors (see note above) |
+| NIFTY | Index level | **Benchmark** — forward returns and buy-and-hold |
 
 The date column is parsed with one format for the whole column (DD/MM/YYYY, MM/DD/YYYY, ISO and a few others are detected; DD/MM/YYYY wins when the data is ambiguous). Rows are sorted by date, and if a date appears twice only the first row is used.
+
+### Validation: Benchmark Returns, Not Target Change
+
+Select a **Benchmark Price Column** in the sidebar (default `NIFTY`) and signals are
+scored against forward *returns* on the index, measured as **excess over
+buy-and-hold on the identical eligible sample**. This matters: a signal that fires
+in a market with upward drift earns a positive raw return for free, so only the
+excess is evidence. The reported t-statistic tests the excess, with Newey–West HAC
+errors for the overlapping windows.
+
+Without a benchmark the app falls back to forward change in the *target* and says
+so with a warning. That is a weaker claim — a PE ratio falls on an earnings upgrade
+with price unchanged, so it does not establish that a signal says anything about
+the index.
+
+**What the data says (NIFTY, 2006–2026, BUY side, excess over buy-and-hold):**
+
+| Horizon | Buy & Hold | Signal | Excess | t (HAC) | p | N |
+|---------|-----------|--------|--------|---------|---|---|
+| 5D | +0.24% | +0.58% | +0.34% | 1.46 | 0.147 | 369 |
+| 10D | +0.48% | +1.32% | +0.84% | 2.06 | 0.047 | 369 |
+| 20D | +0.97% | +2.55% | +1.58% | 2.08 | 0.053 | 369 |
+
+The BUY edge survives a drawdown-matched control (comparing signal days against
+non-signal days at the *same* drawdown depth): **+1.70% excess at 20D, t = 2.63,
+p = 0.018** — so it is not merely dip-buying in a rising market. It is present and
+significant in 2012–2016, 2017–2021 and 2022–2026, and **absent in 2006–2011**.
+
+**The SELL side has no edge.** Its excess return is negative at all three horizons
+on this data — i.e. SELL signals have preceded *above*-benchmark returns. The
+engine scores both directions symmetrically; the evidence does not, and the app
+now says so in the performance panel. Read the weaker side as a state description,
+not a trade.
+
+Caveats that still apply: no transaction costs, thresholds chosen in-sample, and
+p-values near 0.05 on a single market over one history.
 
 ### A Note on "Breadth"
 
@@ -336,7 +375,7 @@ Conviction_bounded = 100 × tanh(Conviction_raw / 100)
 
 ---
 
-## Application Layout Guide (v3.3.0)
+## Application Layout Guide (v3.4.0)
 
 The Streamlit interface has been reorganized into **four logically flowing tabs** for optimal quantitative comprehension:
 
@@ -416,7 +455,11 @@ The Streamlit interface has been reorganized into **four logically flowing tabs*
 The sidebar is organized into **two collapsible expanders** to prevent visual overflow:
 
 1. **📊 Predictor Columns:** Select/deselect macro predictors for the ensemble model
-2. **Model Configuration:** Target variable, date column, and apply button
+2. **Model Configuration:** Target variable, date column, **benchmark price column**, and apply button
+
+A predictor that restates the target (correlation with the target or its reciprocal
+at or above `CIRCULARITY_CORR_LIMIT = 0.95`) raises a blocking error naming the
+column, since such a configuration produces a flattering R² that measures nothing.
 
 ---
 
@@ -472,6 +515,7 @@ loudly instead of degrading in silence.
 | **v3.2.1** | **2026-04-01** | **ADAM Phase II + Phase III Production Release**: Dynamic Inverse-MAE weighting, double-bounding excision, temporal mapping fixes, Hurst safeguards, UI/UX reorganization (4-tab layout, Primary Signal above tabs, Swing-style timeframe buttons), visualization standards, code quality improvements |
 | **v3.2.2** | **2026-04-05** | **Production Patch**: Devcontainer configuration corrected (entry point fixed to `correl.py`), logging standardized to use dynamic `VERSION` constant, production deployment hardening |
 | **v3.2.3** | **2026-04-06** | **Production Cleanup**: Dead code removal (3 functions, 1 import, dead branches), security hardening (secrets file removed), code quality fixes (trailing commas, misleading comments, unused variables), comprehensive refactoring for production deployment readiness |
+| **v3.4.0** | **2026-12-24** | **Return-Based Validation**: signals scored against forward NIFTY returns and buy-and-hold excess (BUY +0.84% at 10D, p=0.047; survives drawdown-matched control at p=0.018) instead of forward change in the target; benchmark column selector; BUY/SELL asymmetry surfaced (SELL has no edge); circular-predictor guard; PB/DY restored to defaults on measured evidence; fixed startup crash from `st.secrets` running before `set_page_config`; Google Sheets loader falls back to the `gviz` endpoint behind restrictive egress |
 | **v3.3.0** | **2026-12-24** | **Signal Calibration & Honesty**: z-score denominator corrected (was shrinking z ~2.9x, window-dependently) and scale decoupled from lookback so the five timeframes are comparable; dead `bai_perron` import split out, restoring ADF/KPSS and DFA Hurst (Hurst had been pinned to exactly 0.5); leaky integrator given unity steady-state gain (was amplifying 1.875x against 0–100 thresholds) and data-responsive bands; Newey–West HAC significance for overlapping windows; price-ratio predictors removed from defaults; first test suite (31 tests); documentation reconciled and a Known Gaps section added |
 
 ---
@@ -483,12 +527,17 @@ features. Each is a decision for the owner, not an oversight to be quietly fixed
 
 | Gap | Status | What it would take |
 |-----|--------|--------------------|
+| **Fair value loses badly to a random walk** | `R² vs RW = −13.5` on the default configuration. Fair value is a far worse forecast of PE than *yesterday's PE*, so most of the residual's variance is model error rather than mispricing. The OOS R² of 0.92 is measured against the unconditional mean, which a near-unit-root series beats trivially. The signal still works (see Validation) because the residual is a useful mean-reverting *state variable* — but the product must not be described as forecasting PE. The app now warns when this is negative. | Model the *change* in PE rather than its level, or accept the residual as a state variable and drop forecasting language entirely. This is the deepest open question in the system. |
+| **SELL signals have no measurable edge** | Negative excess return over buy-and-hold at all three horizons; the engine nonetheless scores both directions symmetrically. Surfaced in the performance panel rather than silently corrected — flipping or disabling a side on marginal evidence is exactly the overfitting trap this audit was meant to catch. | Decide deliberately: disable SELL, treat it as a state label only, or re-derive a separate threshold for it on a training split. |
+| **In-sample threshold selection** | `CONVICTION_MODERATE` is applied to the same history that produced the reported statistics, so the quoted p-values are optimistic beyond what HAC corrects. | Hold out a validation period, or choose thresholds on a training split only. |
+| **No transaction costs** | Excess returns are gross. At 369 signals over 20 years the turnover is low, but the 5D figures in particular would not survive meaningful costs. | Add a cost assumption to the performance panel. |
 | **Structural break detection** | Not implemented. `detect_structural_breaks()` has always returned `[]`: it was written against `statsmodels.tsa.regime_switching.bai_perron.BaiPerronTest`, which exists in no statsmodels release, so the import failed and the guard short-circuited. | Add `ruptures` (dynamic programming over breakpoints, closest to Bai–Perron 1998) or implement the global DP search. Binary segmentation is easier but is a *different estimator* and must not be labelled Bai–Perron. |
-| **Signal validation targets the wrong variable** | `FwdChg_{5,10,20}` is the forward change in the **target** (PE), not index returns. A BUY whose "performance" is a rising PE has been measured against a ratio that moves on earnings revisions with price flat. | Add an index level/close column to the source sheet and compute forward returns from it. Cannot be fixed without that data. |
-| **No cost or benchmark accounting** | Hit rates and average forward changes carry no transaction costs, no buy-and-hold comparison, no drawdown. | Add a benchmark column to the signal performance table. |
-| **In-sample threshold selection** | `CONVICTION_MODERATE` is applied to the same history that produced the reported statistics. | Hold out a validation period, or report thresholds chosen on a training split only. |
+| **Edge is absent in 2006–2011** | The BUY edge is significant in the three later subperiods and negative in the earliest one. Either the relationship genuinely changed, or the early data is thinner. | Investigate the early sample, and consider whether break detection (above) would have caught the change. |
 | **Lookback horizons measure different things** | Even with a common scale window, a 5D reference level tracks the series closely while a 50D level lags, so deviations are systematically larger at longer lookbacks (a real horizon effect, no longer a normalisation artifact). Aggregating them into one percentage still averages non-identical quantities. | Either accept it as intended (agreement across horizons) or weight lookbacks explicitly rather than equally. |
 | **Conviction band is not a credible interval** | It is the standard error of an exponentially-weighted mean. Useful, but it does not express uncertainty about fair value or about the signal being right. | A genuine posterior needs a state-space model with a measurement equation. |
+
+**Closed in v3.4.0:** signal validation now measures forward *returns* on a
+benchmark against buy-and-hold, rather than forward change in the target.
 
 ## License
 

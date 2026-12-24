@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-AARAMBH (आरंभ) v3.3.0 — Fair Value Breadth
+AARAMBH (आरंभ) v3.4.0 — Fair Value Breadth
 A @thebullishvalue Product
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -76,7 +76,7 @@ except ImportError:
 # CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 PRODUCT_NAME = "Aarambh"
 COMPANY = "@thebullishvalue"
 
@@ -119,25 +119,41 @@ TIMEFRAME_TRADING_DAYS = {"1M": 21, "6M": 126, "1Y": 252, "2Y": 504}
 
 # Default predictors for NIFTY50 use case.
 #
-# NIFTY50_PB and NIFTY50_DY are deliberately NOT defaults against a NIFTY50_PE
-# target: all three share price, so PE/PB = 1/ROE and PE*DY = payout ratio. Fair
-# value becomes an accounting identity (R^2 ~ 0.99) and the macro predictors are
-# assigned almost no weight. Worse, the residual cannot widen in a drawdown -- if
-# price halves, PE and PB halve and DY doubles, so the fitted fair value halves
-# too and the gap stays ~0. The system would be structurally blind to the exact
-# dislocations it exists to find. Both remain selectable in the sidebar for
-# anyone targeting something other than a price ratio.
+# PE, PB and DY all share price, so in principle PE/PB = 1/ROE and PE*DY = payout
+# ratio, and regressing PE on PB and DY risks collapsing into an accounting
+# identity. Measured on the 2006-2026 NIFTY sheet (5,073 obs) that risk does NOT
+# materialise: corr(PE, PB) = 0.28, because ROE and payout move substantially over
+# two decades. Dropping them measurably DEGRADES the signal -- R^2 vs random walk
+# falls from -13.6 to -31.3, and the BUY-side excess return over buy-and-hold goes
+# from p ~ 0.04 to insignificant. They stay in by measurement, not by assumption.
+#
+# The guard that matters is CIRCULARITY_CORR_LIMIT below, which flags a predictor
+# that really is a restatement of the target (e.g. an earnings-yield column, which
+# is exactly 1/PE) rather than one that merely shares a price term.
 DEFAULT_PREDICTORS = (
     "AD_RATIO", "COUNT", "REL_AD_RATIO", "REL_BREADTH",
     "IN10Y", "IN02Y", "IN30Y", "INIRYY", "REPO",
-    "US02Y", "US10Y", "US30Y",
+    "US02Y", "US10Y", "US30Y", "NIFTY50_DY", "NIFTY50_PB",
 )
 
-# Google Sheets URL from Streamlit secrets or environment variable
-try:
-    DEFAULT_SHEET_URL = st.secrets.get("GOOGLE_SHEET_URL")
-except Exception:
-    DEFAULT_SHEET_URL = os.environ.get("GOOGLE_SHEET_URL", "")
+# A predictor correlated with the target (or its reciprocal) above this is treated
+# as a restatement of it, not an explanation of it, and the app warns. 0.95 passes
+# legitimately price-linked ratios such as PB (0.28 here) while catching an
+# identity such as earnings yield.
+CIRCULARITY_CORR_LIMIT = 0.95
+
+# Benchmark price column used to validate signals against forward RETURNS rather
+# than forward change in the target. A fair-value signal on a PE ratio is only
+# interesting if it says something about the index.
+DEFAULT_BENCHMARK = "NIFTY"
+
+# Google Sheets URL. Resolved lazily by get_default_sheet_url(): reading
+# `st.secrets` is itself a Streamlit command, and when no secrets.toml exists it
+# emits a UI message. Doing that at import time ran a Streamlit command BEFORE
+# st.set_page_config() below, so the app died on startup with
+# StreamlitSetPageConfigMustBeFirstCommandError on every deployment without a
+# secrets file -- including the .env local-development path the README documents.
+DEFAULT_SHEET_URL = os.environ.get("GOOGLE_SHEET_URL", "")
 
 # Chart theme
 CHART_BG = "#1A1A1A"
@@ -796,6 +812,54 @@ def _compute_significance(
     }
 
 
+def find_circular_predictors(
+    data: pd.DataFrame,
+    target: str,
+    features: list[str],
+    limit: float = CIRCULARITY_CORR_LIMIT,
+) -> list[tuple[str, float]]:
+    """Flag predictors that restate the target rather than explain it.
+
+    Checks each predictor against the target and against its reciprocal, because
+    the common trap is a column that is algebraically the target inverted (an
+    earnings-yield column against a PE target is exactly 1/PE). Such a predictor
+    produces a fair value that is the target by construction, a near-perfect R²
+    that reads as model quality, and a residual that is rounding error.
+
+    Sharing a price term is NOT by itself circular: on the 2006-2026 NIFTY sheet
+    corr(PE, PB) = 0.28, because ROE moves over two decades. The threshold is set
+    to catch identities, not family resemblance.
+
+    Returns:
+        [(feature_name, correlation), ...] for predictors at or above `limit`,
+        strongest first.
+    """
+    if target not in data.columns:
+        return []
+
+    y = pd.to_numeric(data[target], errors="coerce")
+    flagged: list[tuple[str, float]] = []
+
+    for feat in features:
+        if feat not in data.columns or feat == target:
+            continue
+        x = pd.to_numeric(data[feat], errors="coerce")
+        pair = pd.concat([y, x], axis=1).dropna()
+        if len(pair) < 30:
+            continue
+        y_v, x_v = pair.iloc[:, 0], pair.iloc[:, 1]
+
+        corr = abs(y_v.corr(x_v))
+        # Also test the reciprocal, guarding against division by ~zero
+        if (x_v.abs() > 1e-9).all():
+            corr = max(corr, abs(y_v.corr(1.0 / x_v)))
+
+        if np.isfinite(corr) and corr >= limit:
+            flagged.append((feat, float(corr)))
+
+    return sorted(flagged, key=lambda t: -t[1])
+
+
 def _apply_conviction_bounds(score: float, max_bound: float = 100.0) -> float:
     """Apply soft bounds to conviction score via tanh transformation."""
     return max_bound * np.tanh(score / max_bound)
@@ -835,6 +899,7 @@ class FairValueEngine:
         self.feature_impact_history: list[dict] = []
         self.theta_history: list[float] = []
         self.break_dates: list[int] = []
+        self.benchmark: np.ndarray | None = None
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -844,13 +909,22 @@ class FairValueEngine:
         y: np.ndarray,
         feature_names: list[str] | None = None,
         progress_callback=None,
+        benchmark: np.ndarray | None = None,
     ) -> FairValueEngine:
-        """Run the full walk-forward pipeline."""
+        """Run the full walk-forward pipeline.
+
+        Args:
+            benchmark: Optional price level series aligned with `y` (e.g. the index
+                close). When given, signals are validated against forward RETURNS
+                on this series and measured against buy-and-hold over the same
+                sample, instead of against forward change in the target.
+        """
         start_time = time.time()
 
         self.feature_names = feature_names or [f"X{i}" for i in range(X.shape[1])]
         self.n_samples = len(y)
         self.y = y.copy()
+        self.benchmark = None if benchmark is None else np.asarray(benchmark, dtype=float).copy()
 
         # Start curated logging
         logger.start(f"AARAMBH v{VERSION} — Fair Value Breadth Engine")
@@ -1014,43 +1088,66 @@ class FairValueEngine:
         }
 
     def get_signal_performance(self) -> dict:
-        """Forward change analysis with significance testing."""
+        """Signal performance, measured against buy-and-hold where possible.
+
+        With a benchmark supplied, every figure is a benchmark RETURN and the
+        reported t-statistic tests EXCESS return over buy-and-hold on exactly the
+        same eligible sample. A signal that fires in a market with upward drift
+        earns a positive raw return for free; only the excess is evidence.
+
+        Without a benchmark it falls back to forward change in the target, which
+        is a weaker claim -- `basis` says which was used so the UI cannot present
+        one as the other.
+        """
         ts = self.ts_data
-        results = {}
-        
+        results: dict = {}
+
         burn_in = max(MIN_TRAIN_SIZE + 50, MIN_DATA_POINTS)
-        
+        use_returns = f"FwdRet_{5}" in ts.columns
+        basis = "benchmark return" if use_returns else "target change"
+        prefix = "FwdRet_" if use_returns else "FwdChg_"
+
+        score_all = ts["ConvictionScore"].to_numpy()
+
         for period in (5, 10, 20):
-            buy_changes: list[float] = []
-            sell_changes: list[float] = []
-            
-            for i in range(burn_in, len(ts) - period):
-                score = ts["ConvictionScore"].iloc[i]
-                fwd = ts[f"FwdChg_{period}"].iloc[i]
-                if pd.isna(fwd):
-                    continue
-                if score < -CONVICTION_MODERATE:
-                    buy_changes.append(fwd)
-                if score > CONVICTION_MODERATE:
-                    sell_changes.append(-fwd)
-            
-            # Compute significance statistics
-            buy_stats = _compute_significance(buy_changes, overlap=period)
-            sell_stats = _compute_significance(sell_changes, overlap=period)
-            
+            fwd_all = ts[f"{prefix}{period}"].to_numpy()
+
+            idx = np.arange(burn_in, max(len(ts) - period, burn_in))
+            if len(idx):
+                idx = idx[np.isfinite(fwd_all[idx]) & np.isfinite(score_all[idx])]
+
+            # Buy-and-hold over the identical eligible sample
+            bench_avg = float(np.mean(fwd_all[idx])) if len(idx) else 0.0
+
+            buy_idx = idx[score_all[idx] < -CONVICTION_MODERATE] if len(idx) else idx
+            sell_idx = idx[score_all[idx] > CONVICTION_MODERATE] if len(idx) else idx
+
+            buy_raw = fwd_all[buy_idx]
+            sell_raw = fwd_all[sell_idx]
+
+            # A SELL is a claim the benchmark underperforms, so its excess is negated
+            buy_stats = _compute_significance(list(buy_raw - bench_avg), overlap=period)
+            sell_stats = _compute_significance(list(-(sell_raw - bench_avg)), overlap=period)
+
             results[period] = {
-                "buy_avg": buy_stats["mean"],
-                "buy_hit": float(np.mean([c > 0 for c in buy_changes])) if buy_changes else 0.0,
-                "buy_count": len(buy_changes),
+                "basis": basis,
+                "bench_avg": bench_avg,
+                "buy_avg": float(np.mean(buy_raw)) if len(buy_raw) else 0.0,
+                "buy_excess": buy_stats["mean"],
+                "buy_hit": float(np.mean(buy_raw > 0)) if len(buy_raw) else 0.0,
+                "buy_beat_bench": float(np.mean(buy_raw > bench_avg)) if len(buy_raw) else 0.0,
+                "buy_count": int(len(buy_raw)),
                 "buy_t_stat": buy_stats["t_stat"],
                 "buy_p_value": buy_stats["p_value"],
-                "sell_avg": sell_stats["mean"],
-                "sell_hit": float(np.mean([c > 0 for c in sell_changes])) if sell_changes else 0.0,
-                "sell_count": len(sell_changes),
+                "sell_avg": float(np.mean(sell_raw)) if len(sell_raw) else 0.0,
+                "sell_excess": sell_stats["mean"],
+                "sell_hit": float(np.mean(sell_raw < 0)) if len(sell_raw) else 0.0,
+                "sell_beat_bench": float(np.mean(sell_raw < bench_avg)) if len(sell_raw) else 0.0,
+                "sell_count": int(len(sell_raw)),
                 "sell_t_stat": sell_stats["t_stat"],
                 "sell_p_value": sell_stats["p_value"],
             }
-        
+
         return results
 
     def get_feature_impact_history(self) -> pd.DataFrame:
@@ -1595,22 +1692,33 @@ class FairValueEngine:
         }
 
     def _compute_forward_changes(self) -> None:
-        """Forward % change with winsorization."""
+        """Forward % change in the target, and forward % return on the benchmark.
+
+        `FwdChg_*` is the change in the TARGET variable (e.g. PE). It is not a
+        return: PE falls on an earnings upgrade with price unchanged, so a signal
+        validated only against it has not been shown to say anything about the
+        index. `FwdRet_*` is the actual benchmark return and is what
+        get_signal_performance() uses whenever a benchmark was supplied.
+        """
         n = len(self.ts_data)
-        y_arr = np.asarray(self.y)
-        
-        for period in (5, 10, 20):
+
+        def _forward_pct(series: np.ndarray, period: int) -> np.ndarray:
             fwd = np.full(n, np.nan)
-            y_curr = y_arr[:-period]
-            y_fwd = y_arr[period:]
-
-            valid = np.abs(y_curr) > 1e-10
-            fwd[:-period][valid] = (y_fwd[valid] - y_curr[valid]) / np.abs(y_curr[valid]) * 100
-
+            curr = series[:-period]
+            nxt = series[period:]
+            valid = np.abs(curr) > 1e-10
+            fwd[:-period][valid] = (nxt[valid] - curr[valid]) / np.abs(curr[valid]) * 100
             # Winsorize at ±100% to prevent extreme outliers
-            fwd = np.clip(fwd, -100, 100)
+            return np.clip(fwd, -100, 100)
 
-            self.ts_data[f"FwdChg_{period}"] = fwd
+        y_arr = np.asarray(self.y, dtype=float)
+        for period in (5, 10, 20):
+            self.ts_data[f"FwdChg_{period}"] = _forward_pct(y_arr, period)
+
+        if self.benchmark is not None and len(self.benchmark) == n:
+            bench = np.asarray(self.benchmark, dtype=float)
+            for period in (5, 10, 20):
+                self.ts_data[f"FwdRet_{period}"] = _forward_pct(bench, period)
 
     def _compute_ou_diagnostics(self) -> None:
         """OU estimation with rolling θ for uncertainty-aware projections."""
@@ -1696,21 +1804,55 @@ class FairValueEngine:
 # DATA UTILITIES
 # ══════════════════════════════════════════════════════════════════════════════
 
+def get_default_sheet_url() -> str:
+    """Sheet URL from Streamlit secrets, else the environment.
+
+    Must only be called after st.set_page_config(); see DEFAULT_SHEET_URL.
+    """
+    try:
+        value = st.secrets.get("GOOGLE_SHEET_URL")
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return os.environ.get("GOOGLE_SHEET_URL", "")
+
+
 @st.cache_data(ttl=3600, max_entries=5)
 def load_google_sheet(sheet_url: str) -> tuple[pd.DataFrame | None, str | None]:
-    """Extract sheet ID and GID from a Google Sheets URL, fetch as CSV."""
-    try:
-        sheet_id_match = re.search(r"/d/([a-zA-Z0-9-_]+)", sheet_url)
-        if not sheet_id_match:
-            return None, "Invalid Google Sheets URL — could not extract sheet ID."
-        sheet_id = sheet_id_match.group(1)
-        gid_match = re.search(r"gid=(\d+)", sheet_url)
-        gid = gid_match.group(1) if gid_match else "0"
-        csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-        df = pd.read_csv(csv_url)
-        return df, None
-    except Exception as e:
-        return None, str(e)
+    """Extract sheet ID and GID from a Google Sheets URL, fetch as CSV.
+
+    Two endpoints are tried. `/export` is the usual one but redirects to a
+    rotating `*.googleusercontent.com` shard, which a restricted egress policy
+    will refuse even when docs.google.com itself is allowed. `/gviz/tq` serves
+    the same rows from docs.google.com directly, so it works behind an
+    allowlist; it is the fallback rather than the default because it applies
+    Google's own type coercion to the response.
+    """
+    sheet_id_match = re.search(r"/d/([a-zA-Z0-9-_]+)", sheet_url)
+    if not sheet_id_match:
+        return None, "Invalid Google Sheets URL — could not extract sheet ID."
+
+    sheet_id = sheet_id_match.group(1)
+    gid_match = re.search(r"gid=(\d+)", sheet_url)
+    gid = gid_match.group(1) if gid_match else "0"
+
+    endpoints = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}",
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&gid={gid}",
+    )
+
+    errors = []
+    for url in endpoints:
+        try:
+            df = pd.read_csv(url)
+            if not df.empty:
+                return df, None
+            errors.append("empty response")
+        except Exception as e:  # network, auth, parse
+            errors.append(str(e))
+
+    return None, " | ".join(errors)
 
 
 # Candidate formats for text date columns. Order is the tie-break when several
@@ -2235,7 +2377,8 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     with qual_col2:
         r2_rw = model_stats.get("r2_vs_rw", 0.0)
         rw_class = "success" if r2_rw > 0.05 else "warning" if r2_rw > -0.05 else "danger"
-        _render_metric_card("R² vs RW", f"{r2_rw:+.3f}", "Vs random walk", rw_class)
+        rw_value = f"{r2_rw:+.3f}" if abs(r2_rw) < 100 else f"{r2_rw:+.0f}"
+        _render_metric_card("R² vs RW", rw_value, "Vs random walk", rw_class)
 
     with qual_col3:
         h = signal["hurst"]
@@ -2246,6 +2389,16 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     with qual_col4:
         sp_class = "success" if signal["model_spread"] < 0.5 else "warning" if signal["model_spread"] < 1.5 else "danger"
         _render_metric_card("Model Spread", f"{signal['model_spread']:.2f}", "Ensemble std dev", sp_class)
+
+    if model_stats.get("r2_vs_rw", 0.0) < 0:
+        st.warning(
+            f"**Fair value is a worse forecast of the target than yesterday's value** "
+            f"(R² vs random walk = {model_stats.get('r2_vs_rw', 0.0):+.1f}). A high OOS R² "
+            "is measured against the unconditional mean, which a near-unit-root series beats trivially. Read the "
+            "residual as a mean-reverting state variable, not as evidence that the model predicts the target — "
+            "and note that most of the residual's variance is model error rather than mispricing.",
+            icon="⚠️",
+        )
 
     st.markdown("---")
 
@@ -2521,29 +2674,67 @@ def _render_tab_ml_diagnostics(engine, ts_filtered, x_axis, x_title, signal, mod
         st.info("Feature impact data not available for current configuration.")
 
     st.markdown("---")
-    st.markdown("##### Signal Performance (with Significance)")
-    st.markdown('<p style="color: #888;">Hit rates and t-statistics for conviction-based signals</p>', unsafe_allow_html=True)
-
     perf = engine.get_signal_performance()
+    basis = perf[5].get("basis", "target change")
+    on_returns = basis == "benchmark return"
+
+    st.markdown("##### Signal Performance vs Buy-and-Hold" if on_returns
+                else "##### Signal Performance (forward change in target)")
+    if on_returns:
+        st.markdown(
+            '<p style="color: #888;">Benchmark returns. <strong>Excess</strong> is the signal\'s return '
+            'minus buy-and-hold over the identical eligible sample, and the t-statistic tests the excess, '
+            'not the raw return \u2014 a signal firing in a market with upward drift earns a positive raw '
+            'return for free. Newey\u2013West HAC errors (overlapping windows). No transaction costs; '
+            'thresholds were chosen in-sample.</p>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.warning(
+            "No benchmark column selected, so these are forward changes in the **target variable**, "
+            "not returns. A PE ratio falls on an earnings upgrade with price unchanged, so this does "
+            "not establish that signals say anything about the index. Select a benchmark price column "
+            "in the sidebar to measure against buy-and-hold.",
+            icon="\u26a0\ufe0f",
+        )
+
     perf_rows = []
     for period in (5, 10, 20):
         p = perf[period]
-        buy_sig = "✅" if p["buy_p_value"] < 0.05 else "⚠️" if p["buy_p_value"] < 0.10 else ""
-        sell_sig = "✅" if p["sell_p_value"] < 0.05 else "⚠️" if p["sell_p_value"] < 0.10 else ""
+        buy_sig = "\u2705" if p["buy_p_value"] < 0.05 else "\u26a0\ufe0f" if p["buy_p_value"] < 0.10 else ""
+        sell_sig = "\u2705" if p["sell_p_value"] < 0.05 else "\u26a0\ufe0f" if p["sell_p_value"] < 0.10 else ""
 
         perf_rows.append({
             "Holding Period": f"{period} Days",
-            "Buy Hit Rate": f"{p['buy_hit'] * 100:.1f}%" if p["buy_count"] > 0 else "N/A",
-            "Buy Avg Fwd Chg": f"{p['buy_avg']:.2f}%" if p["buy_count"] > 0 else "N/A",
-            "Buy t-stat": f"{p['buy_t_stat']:.2f} {buy_sig}" if p["buy_count"] > 0 else "N/A",
-            "Buy Count": p["buy_count"],
-            "Sell Hit Rate": f"{p['sell_hit'] * 100:.1f}%" if p["sell_count"] > 0 else "N/A",
-            "Sell Avg Fwd Chg": f"{p['sell_avg']:.2f}%" if p["sell_count"] > 0 else "N/A",
-            "Sell t-stat": f"{p['sell_t_stat']:.2f} {sell_sig}" if p["sell_count"] > 0 else "N/A",
-            "Sell Count": p["sell_count"],
+            "Buy & Hold": f"{p['bench_avg']:+.2f}%",
+            "Buy Avg": f"{p['buy_avg']:+.2f}%" if p["buy_count"] > 0 else "N/A",
+            "Buy Excess": f"{p['buy_excess']:+.2f}%" if p["buy_count"] > 0 else "N/A",
+            "Buy t (excess)": f"{p['buy_t_stat']:.2f} {buy_sig}" if p["buy_count"] > 0 else "N/A",
+            "Buy p": f"{p['buy_p_value']:.3f}" if p["buy_count"] > 0 else "N/A",
+            "Buy N": p["buy_count"],
+            "Sell Avg": f"{p['sell_avg']:+.2f}%" if p["sell_count"] > 0 else "N/A",
+            "Sell Excess": f"{p['sell_excess']:+.2f}%" if p["sell_count"] > 0 else "N/A",
+            "Sell t (excess)": f"{p['sell_t_stat']:.2f} {sell_sig}" if p["sell_count"] > 0 else "N/A",
+            "Sell p": f"{p['sell_p_value']:.3f}" if p["sell_count"] > 0 else "N/A",
+            "Sell N": p["sell_count"],
         })
 
     st.dataframe(pd.DataFrame(perf_rows), hide_index=True)
+
+    # Name the BUY/SELL asymmetry rather than letting the table imply symmetry
+    if on_returns:
+        weak_sides = [
+            side for side, key in (("SELL", "sell"), ("BUY", "buy"))
+            if all(perf[h][f"{key}_p_value"] >= 0.10 or perf[h][f"{key}_excess"] <= 0
+                   for h in (5, 10, 20))
+        ]
+        if weak_sides:
+            st.info(
+                f"**{' and '.join(weak_sides)} signals show no measurable edge over buy-and-hold "
+                f"on this data** at any horizon. The engine scores both directions symmetrically; "
+                f"the evidence does not. Treat the weaker side as a state description, not a trade.",
+                icon="\u2139\ufe0f",
+            )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2593,7 +2784,8 @@ def main() -> None:
             else:
                 st.info("📤 Upload a CSV or Excel file to begin analysis")
         else:
-            sheet_url = st.text_input("Sheet URL", value=DEFAULT_SHEET_URL, label_visibility="collapsed")
+            sheet_url = st.text_input("Sheet URL", value=get_default_sheet_url(),
+                                      label_visibility="collapsed")
 
             # Show Run Analysis button only if no data loaded yet
             if not has_data:
@@ -2655,7 +2847,21 @@ def main() -> None:
             index=(["None"] + all_cols).index(active_date_state),
         )
 
-        available = [c for c in numeric_cols if c != target_col]
+        bench_options = ["None"] + [c for c in numeric_cols if c != target_col]
+        default_bench = DEFAULT_BENCHMARK if DEFAULT_BENCHMARK in bench_options else "None"
+        active_bench_state = st.session_state.get("active_benchmark", default_bench)
+        if active_bench_state not in bench_options:
+            active_bench_state = "None"
+
+        benchmark_col = st.selectbox(
+            "Benchmark Price Column", bench_options,
+            index=bench_options.index(active_bench_state),
+            help=("Index level used to score signals against forward RETURNS and buy-and-hold. "
+                  "Without it, performance can only be measured as forward change in the target, "
+                  "which does not establish that a signal says anything about the index."),
+        )
+
+        available = [c for c in numeric_cols if c not in (target_col, benchmark_col)]
         valid_defaults = [p for p in DEFAULT_PREDICTORS if p in available]
 
         if "active_features" not in st.session_state:
@@ -2680,7 +2886,11 @@ def main() -> None:
             staging_set = set(staging_features)
             active_set = set(st.session_state["active_features"])
             has_pred_changes = staging_set != active_set
-            has_other_changes = (target_col != active_target_state) or (date_col != active_date_state)
+            has_other_changes = (
+                (target_col != active_target_state)
+                or (date_col != active_date_state)
+                or (benchmark_col != active_bench_state)
+            )
             has_changes = has_pred_changes or has_other_changes
 
             if has_pred_changes:
@@ -2693,7 +2903,7 @@ def main() -> None:
                     parts.append(f"−{len(removed)} removed")
                 st.caption(f"Pending: {', '.join(parts)}")
             elif has_other_changes:
-                st.caption("Pending: Target/Date changes")
+                st.caption("Pending: Target / Date / Benchmark changes")
 
             apply_clicked = st.button(
                 "✅ Apply Configuration" if has_changes else "No changes",
@@ -2705,6 +2915,7 @@ def main() -> None:
                 st.session_state["active_target"] = target_col
                 st.session_state["active_features"] = tuple(staging_features)
                 st.session_state["active_date_col"] = date_col
+                st.session_state["active_benchmark"] = benchmark_col
                 st.session_state.pop("engine", None)
                 st.session_state.pop("engine_cache", None)
                 st.rerun()
@@ -2765,6 +2976,7 @@ def main() -> None:
     active_target = st.session_state.get("active_target", target_col)
     active_features = list(st.session_state.get("active_features", staging_features))
     active_date = st.session_state.get("active_date_col", date_col)
+    active_benchmark = st.session_state.get("active_benchmark", benchmark_col)
 
     # ── Data staleness warning ────────────────────────────────────────────
     if active_date != "None" and active_date in df.columns:
@@ -2801,7 +3013,9 @@ def main() -> None:
             pass
 
     # ── Clean & Fit Engine ────────────────────────────────────────────────
-    data = clean_data(df, active_target, active_features, active_date if active_date != "None" else None)
+    bench_requested = active_benchmark not in (None, "None") and active_benchmark in df.columns
+    clean_features = list(active_features) + ([active_benchmark] if bench_requested else [])
+    data = clean_data(df, active_target, clean_features, active_date if active_date != "None" else None)
 
     if len(data) < MIN_DATA_POINTS:
         st.error(f"Need {MIN_DATA_POINTS}+ data points for walk-forward analysis.")
@@ -2812,14 +3026,31 @@ def main() -> None:
         st.error("No valid features found after data cleaning.")
         return
 
+    circular = find_circular_predictors(data, active_target, active_features)
+    if circular:
+        listed = ", ".join(f"**{name}** (|r| = {corr:.3f})" for name, corr in circular)
+        st.error(
+            f"Predictor(s) restate the target rather than explain it: {listed}. "
+            f"Fair value becomes an accounting identity, the OOS R² reads as model quality while "
+            f"measuring nothing, and the residual the whole signal rests on is rounding error. "
+            f"Deselect these in the sidebar.",
+            icon="⛔",
+        )
+
     X = data[active_features].values
     y = data[active_target].values
+    bench_values = (
+        data[active_benchmark].to_numpy(dtype=float)
+        if bench_requested and active_benchmark in data.columns
+        else None
+    )
 
     if active_date != "None" and active_date in data.columns:
         latest_sig = str(data[active_date].max())
     else:
         latest_sig = str(pd.util.hash_pandas_object(data).sum())
-    cache_key = f"{active_target}|{'|'.join(sorted(active_features))}|{len(data)}|{latest_sig}"
+    cache_key = (f"{active_target}|{active_benchmark}|{'|'.join(sorted(active_features))}"
+                 f"|{len(data)}|{latest_sig}")
 
     if st.session_state.get("engine_cache") != cache_key:
         # Cache miss — run engine
@@ -2837,7 +3068,8 @@ def main() -> None:
             progress_bar = st.progress(0, text="Initializing engine...")
 
             engine = FairValueEngine()
-            engine.fit(X, y, feature_names=active_features, progress_callback=progress_bar.progress)
+            engine.fit(X, y, feature_names=active_features,
+                       progress_callback=progress_bar.progress, benchmark=bench_values)
 
             st.session_state["engine"] = engine
             st.session_state["engine_cache"] = cache_key

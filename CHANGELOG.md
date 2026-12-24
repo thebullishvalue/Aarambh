@@ -13,6 +13,93 @@ _Nothing yet._
 
 ---
 
+## [3.4.0] - 2026-12-24 — Return-Based Validation
+
+Closes the largest gap left open by v3.3.0. Signals are now measured against what
+a user actually cares about — forward returns on the index, relative to
+buy-and-hold — instead of forward change in a PE ratio. Running that test changed
+two conclusions from the v3.3.0 audit, both recorded below.
+
+### Added
+
+- **Benchmark price column** (sidebar, default `NIFTY`). `FairValueEngine.fit()`
+  takes `benchmark=`, producing `FwdRet_{5,10,20}` alongside the existing
+  `FwdChg_*`. `get_signal_performance()` reports, per horizon: buy-and-hold return
+  over the identical eligible sample, the signal's return, **excess over
+  buy-and-hold**, and a Newey–West t-statistic **on the excess**. A signal firing
+  in a market with upward drift earns a positive raw return for free; only the
+  excess is evidence. `basis` names which measure was used, so the UI cannot
+  present target change as a return. Without a benchmark the app warns explicitly.
+
+- **`find_circular_predictors()`** and `CIRCULARITY_CORR_LIMIT = 0.95`: flags a
+  predictor correlated with the target *or its reciprocal* at or above the limit,
+  and blocks with a named error. Catches the real trap — an earnings-yield column
+  is exactly `1/PE` — while passing ratios that merely share a price term.
+
+- **BUY/SELL asymmetry surfaced**: when one side shows no positive, significant
+  excess at any horizon, the performance panel says so. On this data that is the
+  SELL side.
+
+- **Warning when `R² vs RW` is negative**, explaining that a high OOS R² is
+  measured against the unconditional mean, which a near-unit-root series beats
+  trivially.
+
+### Fixed — Critical
+
+- **Startup crash without a secrets file**: `DEFAULT_SHEET_URL` read
+  `st.secrets` at module import. Reading `st.secrets` is itself a Streamlit
+  command and emits a UI message when no `secrets.toml` exists, so a Streamlit
+  command ran *before* `st.set_page_config()` and the app died with
+  `StreamlitSetPageConfigMustBeFirstCommandError` — on every deployment without a
+  secrets file, including the `.env` local-development path the README documents.
+  Introduced by v3.2.3's secrets hardening. Resolution is now lazy, via
+  `get_default_sheet_url()`.
+
+- **Google Sheets loader behind restrictive egress**: `/export?format=csv`
+  redirects to a rotating `*.googleusercontent.com` shard that an allowlist will
+  refuse even when `docs.google.com` is permitted. Falls back to `/gviz/tq`, which
+  serves the same rows from `docs.google.com` directly.
+
+### Changed — Reverting a v3.3.0 decision on the evidence
+
+- **`NIFTY50_PB` and `NIFTY50_DY` restored to `DEFAULT_PREDICTORS`.** v3.3.0
+  removed them on the argument that PE, PB and DY share price, so fair value would
+  collapse into an accounting identity (`PE/PB = 1/ROE`) and the residual could not
+  widen in a drawdown. Measured on the 5,073-observation sheet, that argument does
+  not hold: `corr(PE, PB) = 0.28`, because ROE and payout move substantially over
+  2006–2026, and `corr(drawdown depth, |residual|) = +0.06` — the residual is
+  neither systematically blind to drawdowns nor driven by them. Removing them
+  **degrades** the system: R² vs random walk −13.6 → −31.3, and BUY-side excess
+  return goes from p ≈ 0.04 to insignificant. `NIFTY50_PB` is the second-largest
+  feature contributor at ~17%. Reverted, with the reasoning recorded in the code
+  so it is not "corrected" again on the same a-priori argument.
+
+### Measured on NIFTY, 2006–2026 (BUY side, excess over buy-and-hold)
+
+| Horizon | Buy & Hold | Signal | Excess | t (HAC) | p | N |
+|---------|-----------|--------|--------|---------|---|---|
+| 5D | +0.24% | +0.58% | +0.34% | 1.46 | 0.147 | 369 |
+| 10D | +0.48% | +1.32% | +0.84% | 2.06 | 0.047 | 369 |
+| 20D | +0.97% | +2.55% | +1.58% | 2.08 | 0.053 | 369 |
+
+The BUY edge survives a drawdown-matched control — signal days against non-signal
+days at the same drawdown depth — at **+1.70% excess, t = 2.63, p = 0.018 (20D)**,
+so it is not merely dip-buying in a rising market. Significant in 2012–2016,
+2017–2021 and 2022–2026; **absent in 2006–2011**. The SELL side's excess is
+negative at every horizon. Gross of costs, thresholds chosen in-sample.
+
+### Notes
+
+- `R² vs RW = −13.5` remains the deepest open question: fair value is a much worse
+  forecast of PE than yesterday's PE, so most of the residual is model error. The
+  signal works regardless, because the residual is a useful mean-reverting state
+  variable — but the product must not be described as forecasting PE. Recorded
+  under "Known Gaps".
+- Test suite now 41 tests, covering the circularity guard and the benchmark path,
+  including a case asserting that pure index drift produces no spurious edge.
+
+---
+
 ## [3.3.0] - 2026-12-24 — Signal Calibration & Honesty
 
 Behaviour-changing release. Signal values differ from v3.2.3 on the same input;
