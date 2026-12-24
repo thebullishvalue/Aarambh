@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-AARAMBH (आरंभ) v3.2.3 — Fair Value Breadth
+AARAMBH (आरंभ) v3.3.0 — Fair Value Breadth
 A @thebullishvalue Product
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 Walk-forward valuation analysis for market reversals. Identifies where market 
 turns BEGIN using out-of-sample ensemble fair value modeling, Ornstein-Uhlenbeck 
 mean-reversion physics with Andrews (1993) median-unbiased estimation, and 
-Drift-Diffusion (SPRT) accumulated breadth conviction scoring.
+leaky-integrator smoothing of breadth conviction.
 
 Architecture:
     1. Mathematical Primitives   — OU estimation, DDM filter, Hurst exponent (DFA)
@@ -51,10 +51,16 @@ except ImportError:
 try:
     import statsmodels.api as _sm
     from statsmodels.tsa.stattools import adfuller, kpss
-    from statsmodels.tsa.regime_switching.bai_perron import BaiPerronTest
     _HAS_STATSMODELS = True
 except ImportError:
     _HAS_STATSMODELS = False
+
+# Bai-Perron is NOT distributed with statsmodels: there is no
+# `statsmodels.tsa.regime_switching.bai_perron` module in any release. Importing it
+# alongside adfuller/kpss silently disabled ADF, KPSS and the DFA Hurst guard (which
+# gates on adf_pvalue), so three advertised pipeline stages never executed. The flag
+# below keeps break detection honest until a vetted implementation is wired in.
+_HAS_BREAK_TEST = False
 
 try:
     from sklearn.decomposition import PCA
@@ -70,7 +76,7 @@ except ImportError:
 # CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.2.3"
+VERSION = "3.3.0"
 PRODUCT_NAME = "Aarambh"
 COMPANY = "@thebullishvalue"
 
@@ -94,17 +100,37 @@ CONVICTION_WEAK = 20
 Z_EXTREME = 2.0
 Z_THRESHOLD = 1.0
 
+# Trailing window used to estimate the residual's scale (sigma) for z-scoring.
+# Deliberately decoupled from the lookback windows: a lookback sets the reference
+# LEVEL (how far is today from its recent typical value) while scale needs many
+# observations to estimate. Sharing one window for both made a 5D z-score and a
+# 100D z-score incommensurable -- five consecutive days of a persistent series hold
+# almost no independent variation, so sigma was tiny and z exploded. One common
+# scale puts all lookbacks in the same units, which is what aggregating them into a
+# breadth percentage assumes.
+Z_SCALE_WINDOW = 250
+Z_SCALE_MIN_PERIODS = 60
+
 # Staleness
 STALENESS_DAYS = 3
 
 # Timeframe filter mapping (trading days)
 TIMEFRAME_TRADING_DAYS = {"1M": 21, "6M": 126, "1Y": 252, "2Y": 504}
 
-# Default predictors for NIFTY50 use case
+# Default predictors for NIFTY50 use case.
+#
+# NIFTY50_PB and NIFTY50_DY are deliberately NOT defaults against a NIFTY50_PE
+# target: all three share price, so PE/PB = 1/ROE and PE*DY = payout ratio. Fair
+# value becomes an accounting identity (R^2 ~ 0.99) and the macro predictors are
+# assigned almost no weight. Worse, the residual cannot widen in a drawdown -- if
+# price halves, PE and PB halve and DY doubles, so the fitted fair value halves
+# too and the gap stays ~0. The system would be structurally blind to the exact
+# dislocations it exists to find. Both remain selectable in the sidebar for
+# anyone targeting something other than a price ratio.
 DEFAULT_PREDICTORS = (
     "AD_RATIO", "COUNT", "REL_AD_RATIO", "REL_BREADTH",
     "IN10Y", "IN02Y", "IN30Y", "INIRYY", "REPO",
-    "US02Y", "US10Y", "US30Y", "NIFTY50_DY", "NIFTY50_PB",
+    "US02Y", "US10Y", "US30Y",
 )
 
 # Google Sheets URL from Streamlit secrets or environment variable
@@ -129,8 +155,12 @@ COLOR_MUTED = "#888888"
 
 # DDM parameters (calibrated for daily conviction series)
 DDM_LEAK_RATE = 0.08
-DDM_DRIFT_SCALE = 0.15
-DDM_LONG_RUN_VAR = 100.0  # Calibrated to conviction score variance
+# Unity gain: the filter smooths the raw conviction series without rescaling it, so
+# ConvictionScore stays on the same 0-100 scale as the CONVICTION_* thresholds above.
+# (Was 0.15 against a state update that omitted the leak factor on the drift term,
+# which amplified the series ~1.875x and made "STRONG" fire at ~32 raw breadth.)
+DDM_DRIFT_SCALE = 1.0
+DDM_LONG_RUN_VAR = 100.0  # Seed for the EWMA innovation variance
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -452,41 +482,62 @@ def drift_diffusion_filter(
     drift_scale: float = DDM_DRIFT_SCALE,
     long_run_var: float = DDM_LONG_RUN_VAR,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """1D Drift-Diffusion filter with mean-reverting variance.
+    """Leaky evidence integrator with EWMA innovation variance.
 
-    State equation: state_t = (1-λ)×state_{t-1} + λ×drift_t
-    Variance equation: var_t = (1-λ)×var_{t-1} + λ×σ²_LR + 0.5×|drift_t|
+    State (unity steady-state gain)::
+
+        state_t = (1 - λ)·state_{t-1} + λ·drift_t,    drift_t = scale·obs_t
+
+    A constant input c settles at scale·c, so with ``scale = 1`` the filtered
+    series stays on the same scale as its input. The previous form omitted λ on
+    the drift term, giving a steady-state gain of scale/λ = 1.875 — the filter
+    amplified where its own docstring said it normalised.
+
+    Innovation variance (EWMA)::
+
+        σ²_t = (1 - λ)·σ²_{t-1} + λ·(drift_t - state_{t-1})²
+
+    The value returned is the standard error of the exponentially-weighted mean,
+    σ²_state = σ²·λ/(2-λ), so ``state ± 1.96·√var`` is an interval for the
+    smoothed level that widens when the raw series thrashes around the smoothed
+    path and narrows when they agree. The previous recursion converged to
+    ``long_run_var`` regardless of the data, making the band a constant-width
+    decoration carrying no information.
+
+    Note: this is a leaky integrator, not a sequential probability ratio test.
+    There is no likelihood ratio and no decision boundary; ``gains`` is a dummy
+    kept for signature compatibility.
 
     Returns:
-        (filtered_state, dummy_gains, estimate_variances)
+        (filtered_state, dummy_gains, state_variances)
     """
     obs = np.asarray(observations, dtype=np.float64)
     n = len(obs)
     if n == 0:
         return np.array([]), np.array([]), np.array([])
 
-    state = float(np.mean(obs[:min(20, n)])) if n > 0 else 0.0
-    var = long_run_var
+    seed = obs[:min(20, n)]
+    seed = seed[np.isfinite(seed)]
+    state = float(np.mean(seed)) * drift_scale if seed.size else 0.0
+
+    innov_var = float(long_run_var)
+    se_factor = leak_rate / (2.0 - leak_rate)  # var of an EWMA of iid innovations
 
     filtered = np.zeros(n)
     variances = np.zeros(n)
     filtered[0] = state
-    variances[0] = var
+    variances[0] = max(innov_var * se_factor, 1e-6)
 
     for i in range(1, n):
         evidence = obs[i] if np.isfinite(obs[i]) else 0.0
         drift = evidence * drift_scale
 
-        # Leaky integration with mean-reversion
-        state = state * (1 - leak_rate) + drift
-
-        # Mean-reverting variance with capped drift-dependent expansion
-        # Capped to prevent ballooning variance during prolonged regimes
-        var = var * (1 - leak_rate) + leak_rate * long_run_var + min(abs(drift) * 0.5, long_run_var * 0.5)
-        var = max(var, 1e-6)  # Prevent collapse
+        innovation = drift - state
+        state += leak_rate * innovation  # == (1 - λ)·state + λ·drift
+        innov_var = (1.0 - leak_rate) * innov_var + leak_rate * innovation * innovation
 
         filtered[i] = state
-        variances[i] = var
+        variances[i] = max(innov_var * se_factor, 1e-6)
 
     return filtered, np.zeros(n), variances
 
@@ -560,24 +611,22 @@ def detect_structural_breaks(
     max_breaks: int = 3,
     trim: float = 0.15,
 ) -> list[int]:
-    """Bai-Perron multiple breakpoint detection.
-    
+    """Structural breakpoint detection — NOT IMPLEMENTED.
+
+    This has always returned an empty list: it was written against
+    `statsmodels.tsa.regime_switching.bai_perron.BaiPerronTest`, which does not
+    exist in any statsmodels release, so the import failed and the guard short-
+    circuited on every call. Behaviour is unchanged; the claim is not.
+
+    Wiring in real detection is an open decision: either add `ruptures` as a
+    dependency (dynamic programming over breakpoints, closest to Bai-Perron 1998)
+    or implement the global DP search directly. Binary segmentation would be
+    easier but is a different estimator and must not be labelled Bai-Perron.
+
     Returns:
-        List of break indices (relative to series start).
+        Empty list. Callers treat "no breaks" as "do not reset the window".
     """
-    if not _HAS_STATSMODELS or len(series) < 50:
-        return []
-    
-    try:
-        # Bai-Perron test for structural changes
-        bp_test = BaiPerronTest(series)
-        result = bp_test.test_breaks(max_breaks, trim=trim)
-        
-        if hasattr(result, 'break_dates') and result.break_dates is not None:
-            return [int(bd) for bd in result.break_dates]
-    except Exception as e:
-        logging.warning("Bai-Perron test failed: %s", e)
-    
+    del series, max_breaks, trim  # unused until an implementation is wired in
     return []
 
 
@@ -586,11 +635,20 @@ def compute_conformal_zscores(
     window: int,
     min_periods: int = 5,
     alpha: float = 0.05,
+    scale_window: int = Z_SCALE_WINDOW,
+    scale_min_periods: int = Z_SCALE_MIN_PERIODS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Conformal prediction-based z-scores with fat-tail adjustment.
-    
+
     Uses empirical quantiles instead of mean/std for robustness to fat tails.
-    
+    Everything is strictly backward-looking: the current point is excluded from
+    both the level and the scale window.
+
+    The reference LEVEL comes from the `window` (lookback) and the SCALE from a
+    longer common `scale_window`. Keeping them separate is what makes z-scores
+    comparable across lookbacks -- see Z_SCALE_WINDOW. Pass
+    ``scale_window=window`` to recover the single-window behaviour.
+
     Returns:
         (z_scores, lower_bound, upper_bound) at conformal level 1-alpha.
     """
@@ -598,24 +656,37 @@ def compute_conformal_zscores(
     z_scores = np.full(n, np.nan)
     lower_bounds = np.full(n, np.nan)
     upper_bounds = np.full(n, np.nan)
-    
-    s = pd.Series(series)
-    
+
     for i in range(window, n):
         window_data = series[i - window : i]  # EXCLUDE current point (no look-ahead)
-        
+
         if np.sum(np.isfinite(window_data)) < min_periods:
             continue
+
+        # Scale from a longer trailing window, expanding until it is filled
+        scale_start = max(i - scale_window, 0)
+        scale_data = series[scale_start:i]
+        if np.sum(np.isfinite(scale_data)) < min(scale_min_periods, i):
+            scale_data = window_data
         
-        # Empirical quantiles for conformal interval
+        # Empirical quantiles for the conformal prediction interval
         q_lower = np.nanpercentile(window_data, alpha / 2 * 100)
         q_upper = np.nanpercentile(window_data, (1 - alpha / 2) * 100)
         q_median = np.nanmedian(window_data)
-        
-        # Z-score via quantile normalization (robust to outliers)
-        iqr = q_upper - q_lower
+
+        # Z-score via quantile normalization (robust to outliers).
+        # The denominator MUST be an interquartile range: IQR / 1.349 is the
+        # standard robust estimator of sigma under normality. Using the
+        # alpha-level conformal range (2.5-97.5) here instead spans ~3.92 sigma,
+        # which shrank every z-score by ~2.9x AND made the shrinkage depend on
+        # window length (longer windows have wider empirical tails) -- so the
+        # five lookbacks were not on a comparable scale and |z| > Z_EXTREME was
+        # unreachable at 50D and 100D.
+        q25 = np.nanpercentile(scale_data, 25)
+        q75 = np.nanpercentile(scale_data, 75)
+        iqr = q75 - q25
         if iqr > 1e-10:
-            z_scores[i] = (series[i] - q_median) / (iqr / 1.35)  # 1.35 ≈ normal IQR/sigma
+            z_scores[i] = (series[i] - q_median) / (iqr / 1.349)  # 1.349 = normal IQR/sigma
         
         lower_bounds[i] = q_lower
         upper_bounds[i] = q_upper
@@ -671,23 +742,51 @@ def _detect_crossover_signals(z_scores: np.ndarray) -> tuple[np.ndarray, np.ndar
 
 def _compute_significance(
     values: list[float],
+    overlap: int = 1,
 ) -> dict[str, float]:
-    """Compute t-statistic and p-value for a list of values."""
+    """Mean, t-statistic and p-value with a Newey-West HAC standard error.
+
+    Signal samples are daily but their forward windows overlap, so successive
+    observations are strongly serially correlated. The naive s/√n understates
+    the standard error by roughly √overlap (~4.5x at a 20-day horizon), which is
+    the difference between "significant" and "not" for most of these signals.
+
+    Args:
+        values: Realised forward changes at signal dates.
+        overlap: Forward horizon in periods. Sets the Bartlett lag truncation to
+            overlap - 1, the standard choice for overlapping returns.
+    """
     n = len(values)
-    
+
     if n < 3:
         return {"mean": 0.0, "std": 0.0, "t_stat": 0.0, "p_value": 1.0, "n": n}
-    
-    mean_val = np.mean(values)
-    std_val = np.std(values, ddof=1)
-    
+
+    x = np.asarray(values, dtype=np.float64)
+    mean_val = float(np.mean(x))
+    std_val = float(np.std(x, ddof=1))
+
     if std_val < 1e-10:
         return {"mean": mean_val, "std": std_val, "t_stat": np.inf, "p_value": 0.0, "n": n}
-    
-    se = std_val / np.sqrt(n)
+
+    # Newey-West long-run variance with a Bartlett kernel
+    e = x - mean_val
+    max_lag = min(max(int(overlap) - 1, 0), n - 2)
+    lrv = float(e @ e) / n
+    for lag in range(1, max_lag + 1):
+        gamma = float(e[lag:] @ e[:-lag]) / n
+        lrv += 2.0 * (1.0 - lag / (max_lag + 1.0)) * gamma
+
+    # A Bartlett-weighted estimate stays non-negative in theory but can round to
+    # zero or below on short samples; fall back to the iid variance if so.
+    if lrv <= 1e-12:
+        lrv = float(e @ e) / n
+
+    se = float(np.sqrt(max(lrv, 1e-12) / n))
     t_stat = mean_val / se
-    p_value = 2 * (1 - stats.t.cdf(abs(t_stat), n - 1))
-    
+    # Effective sample size after accounting for overlap, for the t reference dist
+    dof = max(int(n / max(int(overlap), 1)) - 1, 1)
+    p_value = 2 * (1 - stats.t.cdf(abs(t_stat), dof))
+
     return {
         "mean": float(mean_val),
         "std": float(std_val),
@@ -760,7 +859,7 @@ class FairValueEngine:
         # Detect structural breaks before walk-forward
         if progress_callback:
             progress_callback(0.05, "Detecting structural breaks...")
-        logger.checkpoint("Structural Break Detection", "Bai-Perron multiple breakpoint test")
+        logger.checkpoint("Structural Break Detection", "not implemented \u2014 skipping")
         self.break_dates = detect_structural_breaks(y)
         if self.break_dates:
             logger.checkpoint("Breaks Found", f"{len(self.break_dates)} breaks at indices {self.break_dates}")
@@ -795,7 +894,7 @@ class FairValueEngine:
         logger.checkpoint("Divergence Detection", "Bullish/Bearish divergence identification")
         self._compute_divergences()
         
-        logger.checkpoint("Forward Changes", "5D/10D/20D winsorized forward returns")
+        logger.checkpoint("Forward Changes", "5D/10D/20D winsorized forward change in target")
         self._compute_forward_changes()
         
         logger.checkpoint("OU Diagnostics", "Andrews MU half-life, ADF/KPSS stationarity tests")
@@ -936,8 +1035,8 @@ class FairValueEngine:
                     sell_changes.append(-fwd)
             
             # Compute significance statistics
-            buy_stats = _compute_significance(buy_changes)
-            sell_stats = _compute_significance(sell_changes)
+            buy_stats = _compute_significance(buy_changes, overlap=period)
+            sell_stats = _compute_significance(sell_changes, overlap=period)
             
             results[period] = {
                 "buy_avg": buy_stats["mean"],
@@ -1744,7 +1843,7 @@ def _render_landing_page() -> None:
             <br>
             <p style='color: var(--text-secondary); font-size: 0.85rem;'>
                 <strong>Ensemble:</strong> Ridge + Huber + ElasticNet + WLS<br>
-                <strong>Validation:</strong> Walk-forward OOS + Structural Break Detection<br>
+                <strong>Validation:</strong> Walk-forward OOS (out-of-sample)<br>
                 <strong>Uncertainty:</strong> Model disagreement + Conformal bounds
             </p>
         </div>
@@ -1772,8 +1871,8 @@ def _render_landing_page() -> None:
         <div class='metric-card primary' style='min-height: 280px; justify-content: flex-start;'>
             <h3 style='color: var(--primary-color); margin-bottom: 0.5rem;'>📊 DDM Conviction</h3>
             <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Drift-Diffusion (SPRT) with mean-reverting variance.
-                Evidence accumulation with 95% confidence bands.
+                Leaky evidence integration over multi-lookback breadth,
+                with bands from the EWMA standard error of the smoothed level.
             </p>
             <br>
             <p style='color: var(--text-secondary); font-size: 0.85rem;'>
@@ -1947,9 +2046,11 @@ def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, 
     # ROW 2: DDM CONVICTION — Full width (the smoothed, bounded signal)
     # ══════════════════════════════════════════════════════════════════════════════
 
-    st.markdown("##### SPRT DDM Confidence Boundaries")
+    st.markdown("##### Smoothed Conviction \u00b7 Leaky Integrator")
     st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Drift-Diffusion accumulation with mean-reverting variance.</p>',
+        '<p style="color: #888; font-size: 0.85rem;">Leaky integration of raw breadth conviction (unity gain). '
+        'Bands are \u00b11.96 standard errors of the exponentially-weighted level \u2014 they widen when the raw '
+        'series thrashes around the smoothed path. Not a posterior credible interval.</p>',
         unsafe_allow_html=True,
     )
 
@@ -2653,7 +2754,8 @@ def main() -> None:
                     <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.5rem;'>Configuration</div>
                     <div style='font-size: 0.75rem; color: var(--text-secondary); line-height: 1.6;'>
                         <div style='margin-bottom: 0.25rem;'><strong style='color: var(--text-muted);'>Lookbacks:</strong> {', '.join(f'{lb}D' for lb in LOOKBACK_WINDOWS)}</div>
-                        <div><strong style='color: var(--text-muted);'>Break Detection:</strong> {'<span style="color: var(--success-green);">● Bai-Perron Active</span>' if _HAS_STATSMODELS else '<span style="color: var(--warning-amber);">⚠ statsmodels missing</span>'}</div>
+                        <div><strong style='color: var(--text-muted);'>Break Detection:</strong> <span style="color: var(--text-muted);">— not implemented</span></div>
+                        <div><strong style='color: var(--text-muted);'>Stationarity Tests:</strong> {'<span style="color: var(--success-green);">● ADF / KPSS active</span>' if _HAS_STATSMODELS else '<span style="color: var(--warning-amber);">⚠ statsmodels missing</span>'}</div>
                     </div>
                 </div>
             </div>

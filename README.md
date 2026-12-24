@@ -1,4 +1,4 @@
-# AARAMBH (आरंभ) v3.2.3 — Fair Value Breadth
+# AARAMBH (आरंभ) v3.3.0 — Fair Value Breadth
 
 **A @thebullishvalue Product**
 
@@ -17,7 +17,8 @@ Walk-forward valuation analysis for market reversals. Identifies where market tu
 7. [Application Layout Guide](#application-layout-guide-v322)
 8. [Running the Application](#running-the-application)
 9. [Version History](#version-history)
-10. [References](#references)
+10. [Known Gaps](#known-gaps)
+11. [References](#references)
 
 ---
 
@@ -25,7 +26,17 @@ Walk-forward valuation analysis for market reversals. Identifies where market tu
 
 Aarambh answers one question: **"Is the market's price justified by its fundamentals right now?"**
 
-It computes a theoretical "Fair Value" for any target variable (typically NIFTY50 PE ratio) using macro predictors (yields, breadth, valuations), then measures the gap between actual and fair. When the gap stretches to extreme levels across *multiple timeframes simultaneously*, it signals a high-conviction reversal origin.
+It computes a theoretical "Fair Value" for any target variable (typically NIFTY50 PE ratio) using macro predictors (yields and market breadth), then measures the gap between actual and fair. When the gap stretches to extreme levels across *multiple timeframes simultaneously*, it signals a high-conviction reversal origin.
+
+> **Do not predict a price ratio from other price ratios.** `NIFTY50_PB` and
+> `NIFTY50_DY` are selectable but are *not* defaults against a `NIFTY50_PE`
+> target, because all three share price: `PE/PB = 1/ROE` and `PE × DY = payout
+> ratio`. Including them turns fair value into an accounting identity (OOS R²
+> ≈ 0.99) and starves the macro predictors of weight. Critically, the residual
+> then *cannot widen in a drawdown*: if price halves, PE and PB halve and DY
+> doubles, so the fitted fair value halves too and the gap stays near zero — the
+> system would be structurally blind to the dislocations it exists to find. A high
+> R² from this configuration is the bug, not the proof.
 
 The system is complementary to **Arthagati** (mood-based sentiment), giving a 2D view: Arthagati says "how does the market *feel*", Aarambh says "how does the market *value*."
 
@@ -44,9 +55,9 @@ The system is complementary to **Arthagati** (mood-based sentiment), giving a 2D
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                    2. STRUCTURAL BREAK DETECTION                            │
-│  Bai-Perron multiple breakpoint test → Regime-aware window resetting        │
-│  Function: detect_structural_breaks()                                       │
+│                    2. STRUCTURAL BREAK DETECTION — NOT IMPLEMENTED          │
+│  Returns [] on every call; windows are never reset. See "Known Gaps".       │
+│  Function: detect_structural_breaks() — inactive                            │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -64,7 +75,7 @@ The system is complementary to **Arthagati** (mood-based sentiment), giving a 2D
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │              4. MULTI-LOOKBACK CONFORMAL Z-SCORES                           │
-│  Lookbacks: 5D, 10D, 20D, 50D, 100D · No look-ahead bias                  │
+│  Lookbacks: 5D/10D/20D/50D/100D · common 250d scale · no look-ahead       │
 │  FairValueEngine._compute_multi_lookback_signals()                          │
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
 │  │  Empirical quantile normalization (fat-tail preservation)           │   │
@@ -79,17 +90,17 @@ The system is complementary to **Arthagati** (mood-based sentiment), giving a 2D
 │  FairValueEngine._compute_breadth_metrics()                                 │
 │  Oversold% = % lookbacks in undervalued zones                               │
 │  Overbought% = % lookbacks in overvalued zones                              │
-│  Raw Conviction = OB% - OS% + 0.5×(Extreme OB - Extreme OS)                 │
+│  Raw Conviction = OB% - OS% + 1.5×(Extreme OB - Extreme OS)                 │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│              6. DRIFT-DIFFUSION FILTER                                      │
+│              6. LEAKY INTEGRATOR (CONVICTION SMOOTHING)                     │
 │  FairValueEngine._compute_ddm_conviction()                                  │
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  State:  s_t = (1-λ)×s_{t-1} + λ×drift_t                            │   │
-│  │  Var:    σ²_t = (1-λ)×σ²_{t-1} + λ×σ²_LR + 0.5×|drift_t|            │   │
-│  │  Output: Smoothed conviction · 95% confidence bands · ±100 bounds   │   │
+│  │  State: s_t = (1-λ)×s_{t-1} + λ×drift_t  (unity gain)               │   │
+│  │  Var:   σ²_t = (1-λ)×σ²_{t-1} + λ×(drift_t − s_{t-1})²              │   │
+│  │  Output: Smoothed conviction · EWMA std-error bands · ±100          │   │
 │  └─────────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -231,9 +242,23 @@ Any tabular dataset with numeric columns. Default Google Sheet layout:
 | COUNT | Market breadth count | Predictor |
 | IN10Y, IN02Y, IN30Y | Indian yields | Predictors |
 | US10Y, US02Y, US30Y | US yields | Predictors |
-| NIFTY50_DY, NIFTY50_PB | Valuation metrics | Predictors |
+| NIFTY50_DY, NIFTY50_PB | Valuation metrics | Selectable, **not** default — see note below |
 
 The date column is parsed with one format for the whole column (DD/MM/YYYY, MM/DD/YYYY, ISO and a few others are detected; DD/MM/YYYY wins when the data is ambiguous). Rows are sorted by date, and if a date appears twice only the first row is used.
+
+### A Note on "Breadth"
+
+The word carries two different meanings in this codebase, and they are easy to
+confuse:
+
+- **Input breadth** — `AD_RATIO`, `REL_BREADTH`, `COUNT`: conventional market
+  breadth (advance/decline), used as *predictors*.
+- **Output breadth** — `OversoldBreadth`, `OverboughtBreadth`: the *percentage of
+  lookback windows* currently classified in a valuation zone. This has nothing to
+  do with advances and declines.
+
+The product name refers to the second. Read "breadth" in any output column or
+chart as "agreement across timeframes".
 
 ### Engine Output (ts_data)
 
@@ -261,10 +286,10 @@ The date column is parsed with one format for the whole column (DD/MM/YYYY, MM/D
 | Function | Purpose | Reference | Used In |
 |----------|---------|-----------|---------|
 | `ornstein_uhlenbeck_estimate` | OU params with Andrews MU correction | Andrews (1993) | Residual half-life, projection |
-| `drift_diffusion_filter` | Leaky DDM with mean-reverting variance | SPRT literature | Conviction smoothing |
+| `drift_diffusion_filter` | Leaky integrator, EWMA innovation variance | — | Conviction smoothing |
 | `hurst_dfa` | Hurst via Detrended Fluctuation Analysis | Peng et al. (1994) | Mean-reversion validation |
-| `detect_structural_breaks` | Bai-Perron multiple breakpoint test | Bai & Perron (1998) | Regime detection |
-| `compute_conformal_zscores` | Quantile-based z-scores | Conformal prediction | Fat-tail preservation |
+| `detect_structural_breaks` | **Not implemented** — returns `[]` | — | (inactive) |
+| `compute_conformal_zscores` | Robust z-scores: level per lookback, scale from a common 250d window | Conformal prediction | Fat-tail preservation |
 
 ---
 
@@ -279,13 +304,21 @@ dx = θ(μ - x)dt + σdW
 - **σ (sigma)**: Volatility of innovations
 - **Half-life**: t₁/₂ = ln(2) / θ
 
-### Drift-Diffusion Filter
+### Leaky Integrator (Conviction Smoothing)
 ```
-State:  s_t = (1 - λ) × s_{t-1} + λ × drift_t
-Variance: σ²_t = (1 - λ) × σ²_{t-1} + λ × σ²_LR + 0.5 × |drift_t|
+State:    s_t  = (1 - λ) × s_{t-1} + λ × drift_t,   drift_t = scale × obs_t
+Variance: σ²_t = (1 - λ) × σ²_{t-1} + λ × (drift_t − s_{t-1})²
+Band:     s_t ± 1.96 × √(σ²_t × λ/(2−λ))
 ```
-- **λ (leak_rate)**: 0.08 (calibrated)
-- **σ²_LR**: Long-run variance (100.0 for conviction scores)
+- **λ (leak_rate)**: 0.08
+- **scale (drift_scale)**: 1.0 — unity steady-state gain, so a constant input `c`
+  settles at `c` and the filtered series stays on the same 0–100 scale as the
+  `CONVICTION_*` thresholds
+- **σ²_LR**: 100.0, the seed for the EWMA innovation variance
+- The band is the standard error of the exponentially-weighted level — it widens
+  when raw conviction fights the smoothed path. It is **not** a posterior credible
+  interval, and this is **not** an SPRT: there is no likelihood ratio and no
+  decision boundary.
 
 ### DFA Hurst Exponent
 ```
@@ -303,7 +336,7 @@ Conviction_bounded = 100 × tanh(Conviction_raw / 100)
 
 ---
 
-## Application Layout Guide (v3.2.3)
+## Application Layout Guide (v3.3.0)
 
 The Streamlit interface has been reorganized into **four logically flowing tabs** for optimal quantitative comprehension:
 
@@ -323,9 +356,9 @@ The Streamlit interface has been reorganized into **four logically flowing tabs*
   - **Dim Red dots (●)**: Conviction +20 to +40 (Moderate overbought)
   - **Bright Red dots (●)**: Conviction > +40 (Strong overbought)
 
-**Row 3 — SPRT DDM Confidence Boundaries (Full Width):**
-- *The smoothed signal* — Drift-Diffusion accumulation with mean-reverting variance
-- 95% confidence bands shown as shaded gold region
+**Row 3 — Smoothed Conviction · Leaky Integrator (Full Width):**
+- *The smoothed signal* — unity-gain leaky integration of raw breadth conviction
+- ±1.96 EWMA standard-error bands as a shaded gold region (not a credible interval)
 
 **Row 4 — Market State (3 cards + table + context):**
 - **Cards:** Oversold Breadth %, Overbought Breadth %, Current Regime (with OU t½)
@@ -404,6 +437,22 @@ streamlit run correl.py
 
 The app will open at `http://localhost:8501`.
 
+### Tests
+
+```bash
+pip install pytest
+pytest tests/ -q
+```
+
+The suite covers the primitives whose defects shipped undetected: z-score
+calibration and cross-lookback comparability, the leaky integrator's steady-state
+gain, HAC significance under overlapping windows, the dependency guards, day-first
+date parsing, and an end-to-end engine run on synthetic data. `requirements.txt`
+pins `scipy==1.14.1`; statsmodels 0.14.4 fails to import against scipy ≥ 1.16
+(`_lazywhere` was removed), which silently disables ADF, KPSS and Hurst — the test
+suite asserts the guard matches reality, so an incompatible environment fails
+loudly instead of degrading in silence.
+
 ### Environment Variables
 
 - **`GOOGLE_SHEET_URL`**: URL of the Google Sheet containing market data. Set via Streamlit Cloud secrets (recommended for deployment) or create a `.env` file from `.env.example` (for local development).
@@ -421,10 +470,25 @@ The app will open at `http://localhost:8501`.
 | v3.1.0 | — | Initial ADAM Critical Fixes: Look-ahead avoidance, Bai-Perron break implementation |
 | v3.2.0 | — | Initial ADAM Phase I: True Conformal quantiles, DDM variance capped, Bai-Perron binding |
 | **v3.2.1** | **2026-04-01** | **ADAM Phase II + Phase III Production Release**: Dynamic Inverse-MAE weighting, double-bounding excision, temporal mapping fixes, Hurst safeguards, UI/UX reorganization (4-tab layout, Primary Signal above tabs, Swing-style timeframe buttons), visualization standards, code quality improvements |
-| **v3.2.3** | **2026-04-06** | **Production Cleanup**: Dead code removal (3 functions, 1 import, dead branches), security hardening (secrets file removed), code quality fixes (trailing commas, misleading comments, unused variables), comprehensive refactoring for production deployment readiness |
 | **v3.2.2** | **2026-04-05** | **Production Patch**: Devcontainer configuration corrected (entry point fixed to `correl.py`), logging standardized to use dynamic `VERSION` constant, production deployment hardening |
+| **v3.2.3** | **2026-04-06** | **Production Cleanup**: Dead code removal (3 functions, 1 import, dead branches), security hardening (secrets file removed), code quality fixes (trailing commas, misleading comments, unused variables), comprehensive refactoring for production deployment readiness |
+| **v3.3.0** | **2026-12-24** | **Signal Calibration & Honesty**: z-score denominator corrected (was shrinking z ~2.9x, window-dependently) and scale decoupled from lookback so the five timeframes are comparable; dead `bai_perron` import split out, restoring ADF/KPSS and DFA Hurst (Hurst had been pinned to exactly 0.5); leaky integrator given unity steady-state gain (was amplifying 1.875x against 0–100 thresholds) and data-responsive bands; Newey–West HAC significance for overlapping windows; price-ratio predictors removed from defaults; first test suite (31 tests); documentation reconciled and a Known Gaps section added |
 
 ---
+
+## Known Gaps
+
+Stated plainly, because three of these were previously described as working
+features. Each is a decision for the owner, not an oversight to be quietly fixed.
+
+| Gap | Status | What it would take |
+|-----|--------|--------------------|
+| **Structural break detection** | Not implemented. `detect_structural_breaks()` has always returned `[]`: it was written against `statsmodels.tsa.regime_switching.bai_perron.BaiPerronTest`, which exists in no statsmodels release, so the import failed and the guard short-circuited. | Add `ruptures` (dynamic programming over breakpoints, closest to Bai–Perron 1998) or implement the global DP search. Binary segmentation is easier but is a *different estimator* and must not be labelled Bai–Perron. |
+| **Signal validation targets the wrong variable** | `FwdChg_{5,10,20}` is the forward change in the **target** (PE), not index returns. A BUY whose "performance" is a rising PE has been measured against a ratio that moves on earnings revisions with price flat. | Add an index level/close column to the source sheet and compute forward returns from it. Cannot be fixed without that data. |
+| **No cost or benchmark accounting** | Hit rates and average forward changes carry no transaction costs, no buy-and-hold comparison, no drawdown. | Add a benchmark column to the signal performance table. |
+| **In-sample threshold selection** | `CONVICTION_MODERATE` is applied to the same history that produced the reported statistics. | Hold out a validation period, or report thresholds chosen on a training split only. |
+| **Lookback horizons measure different things** | Even with a common scale window, a 5D reference level tracks the series closely while a 50D level lags, so deviations are systematically larger at longer lookbacks (a real horizon effect, no longer a normalisation artifact). Aggregating them into one percentage still averages non-identical quantities. | Either accept it as intended (agreement across horizons) or weight lookbacks explicitly rather than equally. |
+| **Conviction band is not a credible interval** | It is the standard error of an exponentially-weighted mean. Useful, but it does not express uncertainty about fair value or about the signal being right. | A genuine posterior needs a state-space model with a measurement equation. |
 
 ## License
 

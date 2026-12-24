@@ -9,9 +9,132 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+_Nothing yet._
+
+---
+
+## [3.3.0] - 2026-12-24 — Signal Calibration & Honesty
+
+Behaviour-changing release. Signal values differ from v3.2.3 on the same input;
+this is the point. Five defects below sat in the parts of the system the product
+most relies on, and three of them had been described in the README as working
+features.
+
+### Fixed — Critical
+
+- **Conformal z-score denominator**: `compute_conformal_zscores()` divided by the
+  alpha-level range (2.5–97.5 percentiles) while applying the 1.349 constant that
+  converts an *interquartile* range to sigma. The 2.5–97.5 range spans ~3.92σ, so
+  every z-score was shrunk ~2.9x — and the shrinkage grew with window length,
+  because longer windows have wider empirical tails. Measured on an AR(1) residual
+  series, `|z| > 2.0` fired 6.08% of the time at 5D and **0.00%** at both 50D and
+  100D. "Extreme" was unreachable at the long lookbacks, so 100% breadth — the
+  high-conviction state the product exists to identify — could never occur, and
+  `ConvictionRaw` (which weights extremes 1.5x) was driven almost entirely by the
+  noisiest 5-day window.
+
+- **Z-score scale decoupled from lookback** (`Z_SCALE_WINDOW = 250`): the window
+  was doing double duty, setting both the reference *level* and the *scale*. Five
+  consecutive days of a persistent series hold almost no independent variation, so
+  sigma was tiny and z exploded: after the denominator fix alone, std(z) ran 5.49
+  at 5D against 1.12 at 100D. Level now comes from the lookback and scale from a
+  common 250-day trailing window, both strictly backward-looking. std(z) across the
+  five lookbacks is now 0.68–1.17. Aggregating lookbacks into a single breadth
+  percentage presumes they share units; now they do. Pass `scale_window=window` to
+  recover the old behaviour.
+
+- **Dead `bai_perron` import disabled three pipeline stages**: `adfuller`, `kpss`
+  and `BaiPerronTest` shared one `try` block, and
+  `statsmodels.tsa.regime_switching.bai_perron` exists in no statsmodels release.
+  The `ImportError` set `_HAS_STATSMODELS = False` with statsmodels installed, so
+  ADF and KPSS never ran and returned the `1.0` fallback — which in turn pinned
+  `_compute_hurst()` to **exactly 0.5 on every run**, since it gates on
+  `adf_pvalue > 0.05`. `hurst_dfa()` was never called. The "DFA Hurst" quality card
+  permanently read "random walk" and the mean-reversion validation justifying the
+  OU layer was vacuous. Imports are now split; stationarity tests and DFA Hurst
+  execute for the first time.
+
+- **Leaky integrator steady-state gain**: the state update omitted the leak factor
+  on the drift term (`state*(1-λ) + drift` instead of `state*(1-λ) + λ*drift`),
+  giving a steady-state gain of `scale/λ = 1.875`. The filter *amplified* where its
+  own docstring said it normalised, while `CONVICTION_STRONG = 60` and friends are
+  expressed on the raw 0–100 breadth scale — so "STRONG" fired at roughly 32 raw
+  breadth, i.e. about 2 of 5 lookbacks mildly off fair value. Now unity gain
+  (`DDM_DRIFT_SCALE = 1.0`): a constant input `c` settles at `c`.
+
+- **Conviction bands carried no information**: the variance recursion converged to
+  `long_run_var` regardless of the data, making the "95% confidence bands" a
+  constant-width ribbon. Replaced with an EWMA of squared innovations, returned as
+  the standard error of the exponentially-weighted level (`σ²·λ/(2-λ)`). Band width
+  now tracks how hard the raw series fights the smoothed path.
+
+- **Overlapping-window significance**: `_compute_significance()` used `s/√n` on
+  daily observations with 5/10/20-day forward windows. The effective sample is
+  ~n/h, so standard errors were optimistic by roughly √h (~4.5x at 20 days) — the
+  difference between "significant" and "not" for most of these signals. Now uses a
+  Newey–West HAC estimator with a Bartlett kernel at lag `h-1`, and references the
+  t-distribution at the overlap-adjusted degrees of freedom.
+
+### Changed
+
+- **`NIFTY50_PB` and `NIFTY50_DY` removed from `DEFAULT_PREDICTORS`**: against a
+  `NIFTY50_PE` target these are not independent fundamentals — all three share
+  price, so `PE/PB = 1/ROE` and `PE × DY = payout ratio`. Fair value became an
+  accounting identity (OOS R² ≈ 0.99 that reads as model quality), the macro
+  predictors were starved of weight, and the residual **could not widen in a
+  drawdown**: halve the price and PE and PB halve while DY doubles, so the fitted
+  fair value halves too and the gap stays near zero. The system was structurally
+  blind to the dislocations it exists to find. Both remain selectable in the
+  sidebar for targets that are not price ratios.
+
+- **SPRT branding removed**: there is no likelihood ratio and no decision boundary
+  in `drift_diffusion_filter()`; `gains` is literally `np.zeros(n)`. It is a leaky
+  integrator and is now labelled as one, in the module docstring, the landing card,
+  the Dashboard Row 3 heading and the README.
+
+- **Structural break detection reports honestly**: `detect_structural_breaks()` is
+  documented as not implemented and the Dashboard no longer claims "Bai-Perron
+  Active" (nor "statsmodels missing" when statsmodels is installed and fine). It
+  now reports stationarity-test availability, which is a real signal. Behaviour is
+  unchanged — the function always returned `[]`. Wiring in real detection is an
+  open decision recorded under "Known Gaps".
+
+- **Forward-change log label** corrected from "forward returns" to "forward change
+  in target": `FwdChg_*` measures the target variable (PE), not index returns.
+
+### Fixed — Data Integrity
+
 - **Date Parsing (DD/MM/YYYY)**: The date column was parsed with `pd.to_datetime()` and no format, so pandas inferred MM/DD/YYYY from the sheet's first date (`08/06/2006`). Every date with a day above 12 became NaT and was dropped (3,054 of 5,042 rows in the default sheet), and the remaining rows had day and month swapped, which scrambled the series order, pushed the latest date into the future, and silenced the stale-data warning. New `parse_dates()` picks one format for the whole column (most rows parsed → chronological order → day-first) and is used by both `clean_data()` and the staleness check
 - **Duplicate Dates**: `clean_data()` now keeps only the first row per date after a stable sort, and the app shows a warning naming the repeated dates, so a mistyped date can no longer splice an observation into the wrong point in the series
+
+### Added
+
+- **`tests/` — first test suite** (31 tests): z-score calibration and
+  cross-lookback comparability on both iid and autocorrelated series, look-ahead
+  guards on level *and* scale windows, leaky-integrator steady-state gain and the
+  documented recursion, band responsiveness, HAC vs naive significance, dependency
+  guards asserting `_HAS_STATSMODELS` matches reality, day-first date parsing, and
+  an end-to-end engine run asserting that ADF produces a real p-value and Hurst is
+  measured rather than defaulted.
+
+- **README "Known Gaps"**: the six limitations that remain, including the three
+  this release could not fix without new data or an owner decision — validation
+  targeting PE rather than index returns, absent cost and benchmark accounting, and
+  in-sample threshold selection.
+
+- **README "A Note on Breadth"**: the word means market breadth on the input side
+  (`AD_RATIO`, `REL_BREADTH`) and share-of-lookbacks on the output side
+  (`OversoldBreadth`). Two meanings, one of them non-standard, in the product name.
+
+### Notes
+
+- `requirements.txt` pins `scipy==1.14.1`. statsmodels 0.14.4 fails to import
+  against scipy ≥ 1.16 (`_lazywhere` removed from `scipy._lib._util`), which
+  silently disables ADF, KPSS and Hurst exactly as the `bai_perron` import did. The
+  test suite asserts the guard matches reality, so a drifted environment now fails
+  loudly rather than degrading in silence.
+- Signals are recalibrated, not merely rescaled. Any historical signal log or
+  threshold tuned against v3.2.3 output should be regenerated.
 
 ---
 
