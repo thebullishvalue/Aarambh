@@ -229,6 +229,23 @@ class TestSignalEdge:
         assert correl.signal_edge(np.full(50, np.nan), np.ones(50), 5)["count"] == 0
         assert correl.signal_edge(np.ones(50), np.zeros(50), 5)["excess"] == 0.0
 
+    def test_luck_limit_matches_the_p_value(self):
+        """The grey bar on the chart and the p-value must tell the same story."""
+        rng = np.random.default_rng(7)
+        for strength in (0.0, 0.1, 0.2, 0.3, 0.5):
+            on = _persistent_signal(rng, 2000)
+            r = correl.signal_edge(rng.standard_normal(2000) + strength * on, on, 5)
+            assert (abs(r["excess"]) > r["luck_limit"]) == (r["p_value"] < 0.05 / 6)
+
+    def test_episodes_group_nearby_days_by_side(self):
+        score = np.zeros(200)
+        score[10:15] = score[25:30] = -30
+        score[60:62] = 45
+        assert correl.signal_episodes(score) == [
+            {"signal": "BUY", "start": 10, "end": 29, "days": 10},
+            {"signal": "SELL", "start": 60, "end": 61, "days": 2},
+        ]
+
     def test_holm(self):
         assert correl.holm_adjust([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
         assert correl.holm_adjust([0.9, 0.8]) == pytest.approx([1.0, 1.0])

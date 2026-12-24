@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
+from streamlit.testing.v1.element_tree import ButtonGroup
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -21,6 +22,11 @@ os.environ["GOOGLE_SHEET_URL"] = ""
 import correl  # noqa: E402
 
 SHEET = "https://docs.google.com/spreadsheets/d/test-sheet/edit"
+# The harness reads a single-choice segmented control as a list of characters.
+ButtonGroup.indices = property(
+    lambda self: [self.options.index(self.format_func(v))
+                  for v in ([self.value] if isinstance(self.value, str) else self.value)]
+)
 ENGINE_RUN = "Fair Value Breadth Engine"
 
 
@@ -88,7 +94,8 @@ def app(monkeypatch, capsys):
 
 def test_one_run_per_configuration(app):
     assert app.click("Run Analysis") == 1
-    assert app.click("6M") == 0, "changing the timeframe must not refit"
+    period = app.at.main.get("button_group")[0]
+    assert app.runs(lambda: period.set_value(["6M"]).run()) == 0, "changing the period must not refit"
     assert app.select("Benchmark", "None") == 0, "a staged change must wait for Apply"
     assert app.click("Apply") == 1
     assert app.select("Benchmark", "NIFTY") == 0
@@ -120,6 +127,23 @@ def test_circular_predictor_blocks_the_run(app):
     assert app.runs(lambda: features.set_value(["IN10Y", "NIFTY50_EY"]).run()) == 0
     assert app.click("Apply") == 0
     assert any("NIFTY50_EY" in e.value for e in app.at.error)
+
+
+def test_header_states_the_numbers_and_the_evidence(app):
+    """The first thing on screen must be the reading, its inputs, and how far to trust it."""
+    app.click("Run Analysis")
+    header = next(m.value for m in app.at.markdown if 'class="hero"' in m.value)
+    last = _sheet()["NIFTY50_PE"].iloc[-1]
+    assert f"{last:,.2f}" in header
+    assert "Fair value" in header and "Conviction" in header and "Track record" in header
+
+
+def test_works_without_dates_or_benchmark(app):
+    app.click("Run Analysis")
+    app.select("Date", "None")
+    app.select("Benchmark", "None")
+    assert app.click("Apply") == 1
+    assert any("No benchmark" in w.value for w in app.at.warning)
 
 
 class TestJobRegistry:

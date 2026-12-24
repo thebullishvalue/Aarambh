@@ -1,4 +1,4 @@
-# AARAMBH (आरंभ) v3.5.0 — Fair Value Breadth
+# AARAMBH (आरंभ) v3.6.0 — Fair Value Breadth
 
 **A @thebullishvalue Product**
 
@@ -25,7 +25,7 @@ Measured on the source sheet, 5,073 trading days from 8 Jun 2006 to 24 Dec 2026,
 
 **1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four sub-periods tested, but no sub-period is significant alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
 
-**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.38%. The difference from the full model is +0.02 points (p = 0.97). The app shows this *simple rule* beside the model so the comparison stays visible.
+**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.38%. The difference from the full model is +0.02 points (p = 0.97). The app shows this *simple rule* beside the model, under Track record, so the comparison stays visible.
 
 **3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.3).
 
@@ -66,9 +66,7 @@ Sheet / CSV / Excel
 | ±20 to ±40 | BUY / SELL | Weak |
 | within ±20 | HOLD | Neutral |
 
-One function, `classify_conviction`, sets these for the signal card, the regimes and the track record.
-
-**The band** around smoothed conviction shows how much raw breadth is jumping around the line. It is not a confidence interval.
+One function, `classify_conviction`, sets these for the signal, the regimes and the track record.
 
 **"Breadth" has two meanings here.** `AD_RATIO`, `REL_BREADTH` and `COUNT` are market breadth, used as predictors. `OversoldBreadth` and `OverboughtBreadth` are the share of *lookbacks* that agree.
 
@@ -89,6 +87,23 @@ On 31 March 2021 NSE moved the index PE to consolidated earnings, and PE fell fr
 
 ---
 
+## Reading the screen
+
+The top of the page always shows the signal, actual and fair value, the gap, where conviction sits on its scale, and whether past signals have been reliable. Below it:
+
+| Tab | Question it answers |
+|---|---|
+| **Valuation** | How did we get here? Actual and fair value, the gap, how unusual each lookback finds it, and conviction, on one time axis |
+| **Track record** | Should I believe it? Each signal's advantage against the range luck alone would produce, and every past episode |
+| **Model** | What drives fair value, how good the model is, and how the gap behaves |
+| **Data** | Daily figures, with a CSV of every computed column |
+
+Blue always means cheap and red always means expensive. Model statistics are never coloured good or bad. Corrections made to the data are listed under *Data notes*.
+
+In the Track record chart, the grey bar is the advantage that placebos exceed less than 0.05/6 of the time, in either direction. A dot inside it is not evidence.
+
+---
+
 ## Running it
 
 ```bash
@@ -97,12 +112,12 @@ export GOOGLE_SHEET_URL="https://docs.google.com/spreadsheets/d/<id>/edit"   # o
 streamlit run correl.py
 ```
 
-The app opens at `http://localhost:8501`. The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secrets) as `GOOGLE_SHEET_URL = "..."`, which takes priority. You can also type a URL or upload a file in the sidebar. The sheet must be viewable by anyone with the link.
+The app opens at `http://localhost:8501`. The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secrets) as `GOOGLE_SHEET_URL = "..."`, which takes priority. You can also type a link or upload a file on the start screen. The sheet must be viewable by anyone with the link.
 
 - **Run Analysis** loads the data and starts one run. A full run on the source sheet takes about 30 to 60 seconds.
 - The run continues in the background if you click something or refresh. Pressing Run Analysis again picks it up where it is. Finished results are shared between sessions until the server restarts.
-- **Changing the target, date, benchmark or predictors does nothing until you press Apply.**
-- **Reset Analysis** unloads the data and fetches a fresh copy of the sheet next time.
+- **Changing the target, date, benchmark or predictors** in the sidebar **does nothing until you press Apply.**
+- **Reset and reload data** unloads the data and fetches a fresh copy of the sheet next time.
 - A predictor that restates the target (correlation of 0.95 or more with it or its reciprocal, such as an earnings yield against a PE) **stops the analysis**.
 
 ### Data
@@ -147,7 +162,8 @@ pytest tests/ -q
 
 | Version | Date | Changes |
 |---|---|---|
-| **v3.5.0** | **2026-12-24** | Second audit: one analysis run per configuration, look-ahead removed, results reproducible, calibrated significance tests, earlier claims about the BUY edge withdrawn |
+| **v3.6.0** | **2026-12-24** | Screens redesigned around three questions: where are we, how did we get here, should you believe it |
+| v3.5.0 | 2026-12-24 | Second audit: one analysis run per configuration, look-ahead removed, results reproducible, calibrated significance tests, earlier claims about the BUY edge withdrawn |
 | v3.4.0 | 2026-12-24 | Signals scored against index returns; benchmark selector; startup crash fixed |
 | v3.3.0 | 2026-12-24 | Z-score calibration, unit-gain smoothing, ADF/KPSS/Hurst restored, first tests |
 | v1.0.0 | — | Initial release: in-sample regression, fixed z-scores |

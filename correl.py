@@ -56,7 +56,7 @@ except ImportError:
 # CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 PRODUCT_NAME = "Aarambh"
 COMPANY = "@thebullishvalue"
 
@@ -111,8 +111,12 @@ Z_SCALE_MIN_PERIODS = 60
 # Staleness
 STALENESS_DAYS = 3
 
-# Timeframe filter mapping (trading days)
-TIMEFRAME_TRADING_DAYS = {"1M": 21, "6M": 126, "1Y": 252, "2Y": 504}
+# Timeframe choices: label -> (calendar offset, trading rows when there are no dates)
+TIMEFRAMES = {
+    "1M": (pd.DateOffset(months=1), 21), "6M": (pd.DateOffset(months=6), 126),
+    "1Y": (pd.DateOffset(years=1), 252), "2Y": (pd.DateOffset(years=2), 504),
+    "5Y": (pd.DateOffset(years=5), 1260), "All": (None, None),
+}
 
 # Default predictors for NIFTY50 use case, mirroring the source sheet's own picks.
 #
@@ -136,19 +140,34 @@ CIRCULARITY_CORR_LIMIT = 0.95
 # interesting if it says something about the index.
 DEFAULT_BENCHMARK = "NIFTY"
 
-# Chart theme
-CHART_BG = "#1A1A1A"
-CHART_GRID = "#2A2A2A"
-CHART_ZEROLINE = "#3A3A3A"
-CHART_FONT_COLOR = "#EAEAEA"
+# Colours. Blue and red mean cheap and expensive, everywhere, and nothing else: model
+# quality is never coloured, so a flattering statistic cannot look like good news.
+# The pair stays distinguishable under every common form of colour blindness.
+COLOR_SURFACE = "#1A1A1A"
+COLOR_GRID = "#2A2A2A"
+COLOR_TEXT = "#EAEAEA"
+COLOR_MUTED = "#A0A0A0"
+COLOR_ACTUAL = "#FFC300"
+COLOR_FAIR = "#C4C7CC"
+COLOR_CHEAP = "#4C9BE8"
+COLOR_EXPENSIVE = "#E5604D"
+CHEAP_FILL = "rgba(76,155,232,0.35)"
+EXPENSIVE_FILL = "rgba(229,96,77,0.35)"
 
-# Signal colors
-COLOR_GREEN = "#10b981"
-COLOR_RED = "#ef4444"
-COLOR_GOLD = "#FFC300"
-COLOR_CYAN = "#06b6d4"
-COLOR_AMBER = "#f59e0b"
-COLOR_MUTED = "#888888"
+# Lookback states from extreme cheap to extreme expensive, as (label, colour)
+ZONE_SCALE = (
+    ("Very cheap", "#4C9BE8"), ("Cheap", "#2C5274"), ("Normal", "#242424"),
+    ("Expensive", "#74392F"), ("Very expensive", "#E5604D"),
+)
+
+FRIENDLY_NAMES = {
+    "NIFTY50_PE": "NIFTY 50 PE", "NIFTY50_PB": "NIFTY 50 PB", "NIFTY50_DY": "NIFTY 50 dividend yield",
+    "NIFTY50_EY": "NIFTY 50 earnings yield", "AD_RATIO": "Advance/decline ratio",
+    "REL_AD_RATIO": "Relative advance/decline", "REL_BREADTH": "Relative breadth", "COUNT": "Breadth count",
+    "IN02Y": "India 2-year yield", "IN10Y": "India 10-year yield", "IN30Y": "India 30-year yield",
+    "INIRYY": "India inflation", "REPO": "RBI repo rate", "US02Y": "US 2-year yield",
+    "US10Y": "US 10-year yield", "US30Y": "US 30-year yield",
+}
 
 # Leaky integrator behind smoothed conviction ("DDM" is its historical name)
 DDM_LEAK_RATE = 0.08
@@ -228,7 +247,7 @@ root_logger.setLevel(logging.INFO)
 # ══════════════════════════════════════════════════════════════════════════════
 
 st.set_page_config(
-    page_title="AARAMBH | Fair Value Breadth",
+    page_title="Aarambh | Fair Value Breadth",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -236,176 +255,65 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
     :root {
-        --primary-color: #FFC300;
-        --primary-rgb: 255, 195, 0;
-        --background-color: #0F0F0F;
-        --secondary-background-color: #1A1A1A;
-        --bg-card: #1A1A1A;
-        --bg-elevated: #2A2A2A;
-        --text-primary: #EAEAEA;
-        --text-secondary: #EAEAEA;
-        --text-muted: #888888;
-        --border-color: #2A2A2A;
-        --border-light: #3A3A3A;
-        --success-green: #10b981;
-        --danger-red: #ef4444;
-        --warning-amber: #f59e0b;
-        --info-cyan: #06b6d4;
-        --purple: #8b5cf6;
-        --neutral: #888888;
+        --gold: #FFC300; --cheap: #4C9BE8; --expensive: #E5604D;
+        --surface: #1A1A1A; --raised: #242424; --line: #2A2A2A;
+        --text: #EAEAEA; --muted: #A0A0A0;
     }
-
-    * { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
-    .main, [data-testid="stSidebar"] { background-color: var(--background-color); color: var(--text-primary); }
-    .stApp > header { background-color: transparent; }
-    #MainMenu {visibility: hidden;} footer {visibility: hidden;}
-    .block-container { padding-top: 3.5rem; max-width: 90%; padding-left: 2rem; padding-right: 2rem; }
-
-    [data-testid="collapsedControl"] {
-        display: flex !important; visibility: visible !important; opacity: 1 !important;
-        background-color: var(--secondary-background-color) !important;
-        border: 2px solid var(--primary-color) !important; border-radius: 8px !important;
-        padding: 10px !important; margin: 12px !important;
-        box-shadow: 0 0 15px rgba(var(--primary-rgb), 0.4) !important;
-        z-index: 999999 !important; position: fixed !important;
-        top: 14px !important; left: 14px !important;
-        width: 40px !important; height: 40px !important;
-        align-items: center !important; justify-content: center !important;
+    html, body, .stApp, h1, h2, h3, h4, h5, h6, p, li, button, input, label, table,
+    .stMarkdown div:not([data-testid="stIconMaterial"]), .stMarkdown span:not([data-testid="stIconMaterial"]) {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
     }
-    [data-testid="collapsedControl"]:hover {
-        background-color: rgba(var(--primary-rgb), 0.2) !important;
-        box-shadow: 0 0 20px rgba(var(--primary-rgb), 0.6) !important; transform: scale(1.05);
-    }
-    [data-testid="collapsedControl"] svg { stroke: var(--primary-color) !important; width: 20px !important; height: 20px !important; }
-    [data-testid="stSidebar"] button[kind="header"] { background-color: transparent !important; border: none !important; }
-    [data-testid="stSidebar"] button[kind="header"] svg { stroke: var(--primary-color) !important; }
-    button[kind="header"] { z-index: 999999 !important; }
+    .block-container { max-width: 1240px; padding: 2.5rem 1.5rem 3rem; }
+    #MainMenu, footer { visibility: hidden; }
 
-    .premium-header {
-        background: var(--secondary-background-color); padding: 1.25rem 2rem; border-radius: 16px;
-        margin-bottom: 1.5rem; box-shadow: 0 0 20px rgba(var(--primary-rgb), 0.1);
-        border: 1px solid var(--border-color); position: relative; overflow: hidden; margin-top: 1rem;
-    }
-    .premium-header::before {
-        content: ''; position: absolute; top: 0; left: 0; right: 0; bottom: 0;
-        background: radial-gradient(circle at 20% 50%, rgba(var(--primary-rgb),0.08) 0%, transparent 50%);
-        pointer-events: none;
-    }
-    .premium-header h1 { margin: 0; font-size: 2rem; font-weight: 700; color: var(--text-primary); letter-spacing: -0.50px; position: relative; }
-    .premium-header .tagline { color: var(--text-muted); font-size: 0.9rem; margin-top: 0.25rem; font-weight: 400; position: relative; }
+    .topline { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1.5rem; font-size: .85rem; color: var(--muted); margin-bottom: .75rem; }
+    .topline b { color: var(--gold); letter-spacing: .06em; }
 
-    .metric-card {
-        background-color: var(--bg-card); padding: 1.25rem; border-radius: 12px;
-        border: 1px solid var(--border-color); box-shadow: 0 0 15px rgba(var(--primary-rgb), 0.08);
-        margin-bottom: 0.5rem; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-        position: relative; overflow: hidden; min-height: 160px;
-        display: flex; flex-direction: column; justify-content: center;
-    }
-    .metric-card:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(0,0,0,0.3); border-color: var(--border-light); }
-    .metric-card h4 { color: var(--text-muted); font-size: 0.75rem; margin-bottom: 0.5rem; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; min-height: 30px; display: flex; align-items: center; }
-    .metric-card h3 { color: var(--text-primary); font-size: 1.1rem; font-weight: 700; margin-bottom: 0.5rem; }
-    .metric-card p { color: var(--text-muted); font-size: 0.85rem; line-height: 1.5; margin: 0; }
-    .metric-card h2 { color: var(--text-primary); font-size: 1.75rem; font-weight: 700; margin: 0; line-height: 1; }
-    .metric-card .sub-metric { font-size: 0.75rem; color: var(--text-muted); margin-top: 0.5rem; font-weight: 500; }
-    .metric-card.primary h2 { color: var(--primary-color); }
-    .metric-card.success h2 { color: var(--success-green); }
-    .metric-card.danger h2 { color: var(--danger-red); }
-    .metric-card.info h2 { color: var(--info-cyan); }
-    .metric-card.warning h2 { color: var(--warning-amber); }
-    .metric-card.purple h2 { color: var(--purple); }
-    .metric-card.neutral h2 { color: var(--neutral); }
+    .hero { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 1.5rem 1.75rem; display: flex; flex-wrap: wrap; gap: 1.5rem 3rem; }
+    .hero > div { flex: 1 1 320px; min-width: 0; }
+    .eyebrow { font-size: .8rem; color: var(--muted); }
+    .call { font-size: 3.25rem; font-weight: 700; line-height: 1.1; margin: .1rem 0 .6rem; color: var(--text); }
+    .call .dot { display: inline-block; width: .5em; height: .5em; border-radius: 50%; margin-right: .3em; vertical-align: .08em; background: #6E6E6E; }
+    .call .dot.BUY { background: var(--cheap); } .call .dot.SELL { background: var(--expensive); }
+    .hero p { font-size: 1rem; line-height: 1.55; margin: 0 0 .5rem; }
+    .evidence { flex-basis: 100% !important; border-top: 1px solid var(--line); padding-top: 1rem; font-size: .92rem; color: var(--muted); line-height: 1.5; }
+    .evidence b { color: var(--text); }
 
-    .signal-card { background: var(--bg-card); border-radius: 16px; border: 2px solid var(--border-color); padding: 1.5rem; position: relative; overflow: hidden; }
-    .signal-card.overvalued { border-color: var(--danger-red); box-shadow: 0 0 30px rgba(239, 68, 68, 0.15); }
-    .signal-card.undervalued { border-color: var(--success-green); box-shadow: 0 0 30px rgba(16, 185, 129, 0.15); }
-    .signal-card.fair { border-color: var(--primary-color); box-shadow: 0 0 30px rgba(255, 195, 0, 0.15); }
-    .signal-card .label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1.5px; color: var(--text-muted); font-weight: 600; margin-bottom: 0.5rem; }
-    .signal-card .value { font-size: 2.5rem; font-weight: 700; line-height: 1; }
-    .signal-card .subtext { font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.75rem; }
-    .signal-card.overvalued .value { color: var(--danger-red); }
-    .signal-card.undervalued .value { color: var(--success-green); }
-    .signal-card.fair .value { color: var(--primary-color); }
+    .figures { display: flex; flex-wrap: wrap; gap: 1rem 1.25rem; }
+    .figures > div { flex: 1 1 78px; }
+    .figures .v { font-size: 1.6rem; font-weight: 600; line-height: 1.25; white-space: nowrap; }
+    .key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
 
-    .guide-box { background: rgba(var(--primary-rgb), 0.05); border-left: 3px solid var(--primary-color); padding: 1rem; border-radius: 8px; margin: 1rem 0; color: var(--text-secondary); font-size: 0.9rem; }
-    .guide-box.success { background: rgba(16, 185, 129, 0.05); border-left-color: var(--success-green); }
-    .guide-box.danger { background: rgba(239, 68, 68, 0.05); border-left-color: var(--danger-red); }
-    .guide-box.warning { background: rgba(245, 158, 11, 0.05); border-left-color: var(--warning-amber); }
-    .guide-box.info { background: rgba(6, 182, 212, 0.05); border-left-color: var(--info-cyan); }
+    .scale { position: relative; height: 10px; border-radius: 5px; margin: 2.75rem 0 .5rem;
+             background: linear-gradient(90deg, var(--cheap) 0 calc(40% - 1px), var(--surface) 0 calc(40% + 1px), #4A4A4A 0 calc(60% - 1px), var(--surface) 0 calc(60% + 1px), var(--expensive) 0); }
+    .scale i { position: absolute; top: -5px; width: 6px; height: 20px; margin-left: -3px; border-radius: 3px; background: #FFF; box-shadow: 0 0 0 2px var(--surface); }
+    .scale span { position: absolute; top: -1.75rem; transform: translateX(-50%); font-size: .85rem; font-weight: 600; white-space: nowrap; }
+    .scale-ends { display: grid; grid-template-columns: 2fr 1fr 2fr; font-size: .8rem; color: var(--muted); text-align: center; }
+    .scale-ends :first-child { text-align: left; } .scale-ends :last-child { text-align: right; }
 
-    .info-box { background: var(--secondary-background-color); border: 1px solid var(--border-color); padding: 1.25rem; border-radius: 12px; margin: 0.5rem 0; box-shadow: 0 0 15px rgba(var(--primary-rgb), 0.08); }
-    .info-box h4 { color: var(--primary-color); margin: 0 0 0.5rem 0; font-size: 1rem; font-weight: 700; }
-    .info-box p { color: var(--text-muted); margin: 0; font-size: 0.9rem; line-height: 1.6; }
+    .lead { font-size: 1.05rem; line-height: 1.55; max-width: 46rem; margin: .25rem 0 1rem; }
+    .note { color: var(--muted); font-size: .9rem; line-height: 1.55; max-width: 46rem; margin: 0 0 .75rem; }
+    .swatches { margin-bottom: 1rem; display: flex; flex-wrap: wrap; gap: .35rem 1.1rem; font-size: .8rem; color: var(--muted); }
+    .swatches i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 1px solid #3A3A3A; }
 
-    .conviction-meter { background: var(--bg-elevated); border-radius: 12px; padding: 1rem; margin: 0.5rem 0; }
-    .conviction-bar { height: 8px; border-radius: 4px; background: var(--border-color); overflow: hidden; }
-    .conviction-fill { height: 100%; border-radius: 4px; transition: width 0.5s ease; }
+    .checks { width: 100%; border-collapse: collapse; font-size: .92rem; }
+    .checks th { text-align: left; color: var(--muted); font-weight: 500; font-size: .8rem; }
+    .checks th, .checks td { padding: .7rem .75rem .7rem 0; border: 0 !important; border-bottom: 1px solid var(--line) !important; vertical-align: top; }
+    .checks td:nth-child(2) { font-weight: 600; font-variant-numeric: tabular-nums; }
+    .checks td:nth-child(3) { color: var(--muted); }
 
-    .section-divider { height: 1px; background: linear-gradient(90deg, transparent 0%, var(--border-color) 50%, transparent 100%); margin: 1.5rem 0; }
+    .steps { display: flex; flex-wrap: wrap; gap: 1.25rem 2rem; margin-top: 2rem; }
+    .steps > div { flex: 1 1 200px; font-size: .9rem; line-height: 1.55; color: var(--muted); }
+    .steps b { display: block; color: var(--text); margin-bottom: .25rem; }
 
-    .status-badge { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.8rem; border-radius: 20px; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; }
-    .status-badge.buy { background: rgba(16, 185, 129, 0.15); color: var(--success-green); border: 1px solid rgba(16, 185, 129, 0.3); }
-    .status-badge.sell { background: rgba(239, 68, 68, 0.15); color: var(--danger-red); border: 1px solid rgba(239, 68, 68, 0.3); }
-    .status-badge.neutral { background: rgba(136, 136, 136, 0.15); color: var(--neutral); border: 1px solid rgba(136, 136, 136, 0.3); }
-
-    .stButton>button { border: 2px solid var(--primary-color); background: transparent; color: var(--primary-color); font-weight: 700; border-radius: 12px; padding: 0.75rem 2rem; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); text-transform: uppercase; letter-spacing: 0.5px; }
-    .stButton>button:hover { box-shadow: 0 0 25px rgba(var(--primary-rgb), 0.6); background: var(--primary-color); color: #1A1A1A; transform: translateY(-2px); }
-
-    .stButton>button[kind="primary"] { background: var(--primary-color); color: #1A1A1A; }
-    .stButton>button:disabled { opacity: 0.4; }
-
-    .stTabs [data-baseweb="tab-list"] { gap: 24px; background: transparent; }
-    .stTabs [data-baseweb="tab"] { color: var(--text-muted); border-bottom: 2px solid transparent; background: transparent; font-weight: 600; }
-    .stTabs [aria-selected="true"] { color: var(--primary-color); border-bottom: 2px solid var(--primary-color); background: transparent !important; }
-
-    .stPlotlyChart { border-radius: 12px; background-color: var(--secondary-background-color); padding: 10px 0; overflow: hidden; border: 1px solid var(--border-color); box-shadow: 0 0 25px rgba(var(--primary-rgb), 0.1); }
-    .stDataFrame { border-radius: 12px; background-color: var(--secondary-background-color); border: 1px solid var(--border-color); }
-    
-    /* Table Styling (Swing System Design) */
-    .table-container {
-        width: 100%;
-        overflow-x: auto;
-        border-radius: 12px;
-        background: var(--bg-card);
-        border: 1px solid var(--border-color);
-        box-shadow: 0 4px 20px rgba(0,0,0,0.2);
-        padding: 0;
-    }
-    table.table {
-        width: 100%;
-        table-layout: auto;
-        border-collapse: collapse;
-        color: var(--text-primary);
-    }
-    table.table th, table.table td {
-        padding: 1rem 1.2rem;
-        text-align: left;
-        border-bottom: 1px solid var(--border-color);
-    }
-    table.table th {
-        font-weight: 600;
-        color: var(--primary-color);
-        background-color: var(--bg-elevated);
-        text-transform: uppercase;
-        font-size: 0.85rem;
-        letter-spacing: 0.05em;
-    }
-    table.table td {
-        font-size: 0.95rem;
-    }
-    table.table tr:hover {
-        background: var(--bg-elevated);
-    }
-    
-    .sidebar-title { font-size: 0.75rem; font-weight: 700; color: var(--primary-color); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.75rem; }
-    [data-testid="stSidebar"] { background: var(--secondary-background-color); border-right: 1px solid var(--border-color); }
-    .stTextInput > div > div > input { background: var(--bg-elevated) !important; border: 1px solid var(--border-color) !important; border-radius: 8px !important; color: var(--text-primary) !important; }
-    .stTextInput > div > div > input:focus { border-color: var(--primary-color) !important; box-shadow: 0 0 0 2px rgba(var(--primary-rgb), 0.2) !important; }
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: var(--background-color); }
-    ::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 3px; }
+    .stTabs [data-baseweb="tab-list"] { gap: 1.75rem; }
+    .stTabs [data-baseweb="tab"] p { font-size: 1rem; font-weight: 600; }
+    .stButton > button { border-radius: 8px; font-weight: 600; }
+    .stButton > button[kind="primary"] { color: #1A1A1A; }
+    [data-baseweb="tag"] { background: #2A2A2A !important; } [data-baseweb="tag"] * { color: var(--text) !important; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -683,6 +591,8 @@ def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[s
 
     ``episodes`` counts signal runs more than one horizon apart: the honest
     sample size. ``excess`` is measured against holding throughout.
+    ``luck_limit`` is the excess, in either direction, that placebos exceed only
+    0.05/6 of the time.
     """
     f = np.asarray(forward, dtype=np.float64)
     on = np.asarray(active, dtype=bool)
@@ -697,6 +607,7 @@ def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[s
         "avg": float(f[on].mean()) if k else 0.0,
         "excess": float(f[on].mean() - f.mean()) if k else 0.0,
         "p_value": 1.0,
+        "luck_limit": float("nan"),
     }
     if result["episodes"] < 3 or k == n:
         return result
@@ -707,7 +618,21 @@ def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[s
     skip = min(PLACEBO_MIN_SHIFT, n // 10)  # near-zero offsets are not placebos
     placebo = np.abs(edges[skip : n - skip])
     result["p_value"] = float((1 + np.sum(placebo >= abs(result["excess"]) - 1e-12)) / (1 + len(placebo)))
+    # The edge a signal must exceed to count once all six tests are allowed for.
+    result["luck_limit"] = float(np.quantile(placebo, 1 - 0.05 / (2 * len(FORWARD_HORIZONS))))
     return result
+
+
+def signal_episodes(conviction: np.ndarray, gap: int = FORWARD_HORIZONS[-1]) -> list[dict]:
+    """Group BUY and SELL days into episodes, joining days at most `gap` rows apart."""
+    calls = np.array([classify_conviction(s)[0] for s in conviction])
+    episodes = []
+    for side in ("BUY", "SELL"):
+        days = np.flatnonzero(calls == side)
+        if len(days):
+            for run in np.split(days, np.flatnonzero(np.diff(days) > gap) + 1):
+                episodes.append({"signal": side, "start": int(run[0]), "end": int(run[-1]), "days": len(run)})
+    return sorted(episodes, key=lambda e: e["start"])
 
 
 def holm_adjust(p_values: list[float]) -> list[float]:
@@ -855,7 +780,6 @@ class FairValueEngine:
         self.ou_projection_lower: np.ndarray = np.array([])
         self.hurst: float = 0.5
         self.latest_feature_impacts: dict = {}
-        self.feature_impact_history: list[dict] = []
         self.benchmark: np.ndarray | None = None
 
     # ── Public API ────────────────────────────────────────────────────────
@@ -960,24 +884,6 @@ class FairValueEngine:
     def get_model_stats(self) -> dict:
         return self.model_stats
 
-    def get_regime_stats(self) -> dict:
-        ts = self.ts_data
-        regime_counts = ts["Regime"].value_counts()
-        return {
-            "strongly_oversold": regime_counts.get("STRONGLY OVERSOLD", 0),
-            "oversold": regime_counts.get("OVERSOLD", 0),
-            "neutral": regime_counts.get("NEUTRAL", 0),
-            "overbought": regime_counts.get("OVERBOUGHT", 0),
-            "strongly_overbought": regime_counts.get("STRONGLY OVERBOUGHT", 0),
-            "current_regime": ts["Regime"].iloc[-1],
-            "total_buy_signals": ts["BuySignalBreadth"].sum(),
-            "total_sell_signals": ts["SellSignalBreadth"].sum(),
-            "total_bull_div": ts["BullishDiv"].sum(),
-            "total_bear_div": ts["BearishDiv"].sum(),
-            "total_pivot_tops": ts["IsPivotTop"].sum(),
-            "total_pivot_bottoms": ts["IsPivotBottom"].sum(),
-        }
-
     def get_signal_performance(self) -> dict:
         """Track record of the live BUY/SELL rule at each forward horizon.
 
@@ -1016,12 +922,6 @@ class FairValueEngine:
             side["p_adjusted"] = adjusted
         return results
 
-    def get_feature_impact_history(self) -> pd.DataFrame:
-        """Return time-series of feature impacts."""
-        if not self.feature_impact_history:
-            return pd.DataFrame()
-        return pd.DataFrame(self.feature_impact_history)
-
     # ── Private: Walk-Forward Regression ──────────────────────────────────
 
     def _walk_forward_regression(self, X: np.ndarray, y: np.ndarray, report) -> None:
@@ -1034,7 +934,6 @@ class FairValueEngine:
         n = self.n_samples
         self.predictions = np.full(n, np.nan)
         self.model_spread = np.full(n, np.nan)
-        self.feature_impact_history = []
         member_preds = np.full((n, len(ENSEMBLE_MEMBERS)), np.nan)
 
         ages = np.arange(MAX_TRAIN_SIZE - 1, -1, -1)
@@ -1156,7 +1055,6 @@ class FairValueEngine:
         names = np.asarray(self.feature_names)[usable]
         impacts = {str(k): float(v) for k, v in zip(names, magnitude / magnitude.sum() * 100, strict=True)}
         self.latest_feature_impacts = dict(sorted(impacts.items(), key=lambda kv: -kv[1]))
-        self.feature_impact_history.append({"index": row, **impacts})
 
     # ── Private: Analytics Pipeline ───────────────────────────────────────
 
@@ -1566,750 +1464,477 @@ def analysis_key(features: list[str], *arrays: np.ndarray | None) -> str:
 
 
 def apply_chart_theme(fig: go.Figure) -> None:
-    """Apply the @thebullishvalue dark theme to any Plotly figure (mutates in place)."""
+    """House style for every Plotly figure (mutates in place)."""
     fig.update_layout(
-        template="plotly_dark",
-        plot_bgcolor=CHART_BG,
-        paper_bgcolor=CHART_BG,
-        font=dict(family="Inter", color=CHART_FONT_COLOR),
-        margin=dict(t=40, l=20, r=20, b=20),
-        hoverlabel=dict(bgcolor=CHART_BG, font_size=12),
+        template="plotly_dark", plot_bgcolor=COLOR_SURFACE, paper_bgcolor=COLOR_SURFACE,
+        font=dict(family="Inter, sans-serif", size=13, color=COLOR_MUTED),
+        margin=dict(t=36, l=16, r=16, b=16), showlegend=False,
+        hoverlabel=dict(bgcolor="#242424", bordercolor="#3A3A3A", font=dict(size=13, color=COLOR_TEXT)),
     )
-    fig.update_xaxes(gridcolor=CHART_GRID, zerolinecolor=CHART_ZEROLINE)
-    fig.update_yaxes(gridcolor=CHART_GRID, zerolinecolor=CHART_ZEROLINE)
+    fig.update_xaxes(gridcolor=COLOR_GRID, zeroline=False, automargin=True)
+    fig.update_yaxes(gridcolor=COLOR_GRID, zeroline=False, automargin=True)
+
+
+def _show_chart(fig: go.Figure, key: str) -> None:
+    st.plotly_chart(fig, use_container_width=True, key=key, config={"displayModeBar": False})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UI RENDERING
+#
+# Three questions, in order: where are we now (the header), how did we get here
+# (Valuation), and should you believe it (Track record). How it is computed (Model)
+# and the raw rows (Data) come last.
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _render_header() -> None:
-    st.markdown("""
-    <div class="premium-header">
-        <h1>AARAMBH : Fair Value Breadth</h1>
-        <div class="tagline">Walk-Forward Valuation · OU Mean-Reversion · Breadth Conviction | Quantitative Reversal Analysis</div>
-    </div>
-    """, unsafe_allow_html=True)
+def friendly(column: str) -> str:
+    return FRIENDLY_NAMES.get(column, column)
 
 
-def _render_landing_page() -> None:
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        st.markdown("""
-        <div class='metric-card purple' style='min-height: 280px; justify-content: flex-start;'>
-            <h3 style='color: var(--purple); margin-bottom: 0.5rem;'>🎯 Walk-Forward Fair Value</h3>
-            <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Rolling two-year regression. Every fair value comes from models
-                trained only on earlier days.
-            </p>
-            <br>
-            <p style='color: var(--text-secondary); font-size: 0.85rem;'>
-                <strong>Ensemble:</strong> Ridge + Huber + ElasticNet + PCA-WLS<br>
-                <strong>Validation:</strong> Walk-forward OOS (out-of-sample)<br>
-                <strong>Uncertainty:</strong> Disagreement between the four models
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with col2:
-        st.markdown("""
-        <div class='metric-card info' style='min-height: 280px; justify-content: flex-start;'>
-            <h3 style='color: var(--info-cyan); margin-bottom: 0.5rem;'>📉 OU Mean-Reversion</h3>
-            <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                How fast the gap to fair value has been closing,
-                with bias-corrected half-life and a projected range.
-            </p>
-            <br>
-            <p style='color: var(--text-secondary); font-size: 0.85rem;'>
-                <strong>Output:</strong> Half-life, past year and full history<br>
-                <strong>Projection:</strong> 90-day path with 95% range<br>
-                <strong>Validation:</strong> ADF, KPSS and DFA Hurst
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with col3:
-        st.markdown("""
-        <div class='metric-card primary' style='min-height: 280px; justify-content: flex-start;'>
-            <h3 style='color: var(--primary-color); margin-bottom: 0.5rem;'>📊 Breadth Conviction</h3>
-            <p style='color: var(--text-muted); font-size: 0.9rem; line-height: 1.6;'>
-                Agreement across five lookbacks, smoothed over about two weeks,
-                and scored against what the index did next.
-            </p>
-            <br>
-            <p style='color: var(--text-secondary); font-size: 0.85rem;'>
-                <strong>Lookbacks:</strong> 5D, 10D, 20D, 50D, 100D<br>
-                <strong>Smoothing:</strong> Leaky integrator (λ = 0.08)<br>
-                <strong>Range:</strong> Soft-bounded ±100
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-    st.markdown("""
-    <div class='info-box'>
-        <h4>🚀 Getting Started</h4>
-        <p>Use the <strong>Sidebar</strong> to load data (CSV/Excel or Google Sheet).
-        Select a <strong>Target</strong> and <strong>Predictors</strong>, then click <strong>Run Analysis</strong> to execute the walk-forward engine.</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-
-def _render_footer() -> None:
-    utc_now = datetime.now(timezone.utc)
-    ist_now = utc_now + timedelta(hours=5, minutes=30)
-    current_time_ist = ist_now.strftime("%Y-%m-%d %H:%M:%S IST")
-    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-    st.caption(f"© {ist_now.year} {PRODUCT_NAME} | {COMPANY} | v{VERSION} | {current_time_ist}")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# TAB RENDERING FUNCTIONS (Phase III - Consolidated)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _render_metric_card(label: str, value: str, subtext: str = "", color_class: str = "neutral") -> None:
-    """DRY helper for rendering metric cards consistently."""
-    esc = html.escape
-    card_class = f"metric-card {esc(color_class)}"
-    card_style = 'style="min-height: 120px;"'
-
-    st.markdown(
-        f'<div class="{card_class}" {card_style}>'
-        f"<h4>{esc(label)}</h4>"
-        f"<h2>{esc(value)}</h2>"
-        f'{"" if not subtext else f"<div class=\"sub-metric\">{esc(subtext)}</div>"}'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def _track_record(performance: dict, side: str) -> str:
-    """One sentence on how past signals of this kind actually did."""
-    horizon = FORWARD_HORIZONS[-1]
-    record = performance[horizon][side]
-    if record["episodes"] < 3:
-        return f"There are too few past {side.upper()} signals to judge."
-    on_returns = record_basis(performance) == "benchmark return"
-    unit = "return versus buy-and-hold" if on_returns else "change in the target versus its average"
-    advantage = record["excess"] if side == "buy" else -record["excess"]
-    verdict = (
-        "statistically reliable after adjusting for multiple tests"
-        if record["p_adjusted"] < 0.05 and record["excess"] > 0
-        else "not statistically distinguishable from luck"
-    )
-    return (
-        f"Track record: over the {horizon} trading days after past {side.upper()} days, the {unit} averaged "
-        f"{advantage:+.2f}% across {record['episodes']} separate episodes, which is {verdict} "
-        f"(adjusted p = {record['p_adjusted']:.2f})."
-    )
+def _when(value) -> str:
+    return value.strftime("%d %b %Y") if isinstance(value, (pd.Timestamp, datetime)) else f"row {value}"
 
 
 def record_basis(performance: dict) -> str:
     return performance[FORWARD_HORIZONS[0]]["basis"]
 
 
-def _render_primary_signal(signal: dict, performance: dict) -> None:
-    """Render the signal card, always visible above the tabs."""
-    call = signal["signal"]
-    signal_class = {"BUY": "undervalued", "SELL": "overvalued"}.get(call, "fair")
-    signal_emoji = {"BUY": "🟢", "SELL": "🔴"}.get(call, "🟡")
-
-    badges = ""
-    if signal["has_bullish_div"]:
-        badges += ' • <span class="status-badge buy">🔔 BULLISH DIVERGENCE</span>'
-    if signal["has_bearish_div"]:
-        badges += ' • <span class="status-badge sell">🔔 BEARISH DIVERGENCE</span>'
-
-    if call == "HOLD":
-        explanation = (
-            f"Smoothed conviction is {signal['conviction_score']:+.0f}, inside the neutral zone "
-            f"(−{CONVICTION_WEAK} to +{CONVICTION_WEAK}). The gap to fair value is not unusual by its recent history."
-        )
-    else:
-        side, breadth = (
-            ("below", signal["oversold_breadth"]) if call == "BUY" else ("above", signal["overbought_breadth"])
-        )
-        explanation = (
-            f"Smoothed conviction is {signal['conviction_score']:+.0f}: the target has been unusually far {side} "
-            f"where its predictors put it. Right now {breadth:.0f}% of lookbacks agree. "
-            f"{_track_record(performance, call.lower())}"
-        )
-
-    st.markdown(
-        f'<div class="signal-card {signal_class}" style="padding: 1.5rem;">'
-        f'<div class="label">WALK-FORWARD SIGNAL</div>'
-        f'<div class="value">{signal_emoji} {call}</div>'
-        f'<div class="subtext">'
-        f'<strong>{signal["strength"]}</strong> Strength • '
-        f'<strong>{signal["agreement"]}</strong> Lookback Agreement • '
-        f'Gap half-life <strong>{signal["ou_half_life"]:.0f}d</strong>{badges}'
-        f'</div>'
-        f'<div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-color); font-size: 0.85rem; line-height: 1.5; color: var(--text-secondary);">'
-        f'<strong>Why this signal?</strong> {html.escape(explanation)}'
-        f'</div>'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("---")
-
-
-def _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target, performance) -> None:
-    """Dashboard tab content (excluding Primary Signal which is now above tabs)."""
-
-    # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 1: BASE CONVICTION — Full width (the raw signal generator)
-    # ══════════════════════════════════════════════════════════════════════════════
-
-    st.markdown("##### Base Conviction Score")
-    st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Overbought% − Oversold% across all lookbacks, with extreme readings weighted 1.5×. '
-        'Negative = oversold bias, Positive = overbought bias.</p>',
-        unsafe_allow_html=True,
-    )
-
-    if "ConvictionRaw" in ts_filtered.columns:
-        fig_raw = go.Figure()
-
-        # Area fills for visual clarity
-        fig_raw.add_trace(go.Scatter(
-            x=x_axis, y=ts_filtered["ConvictionRaw"].clip(lower=0),
-            fill="tozeroy", fillcolor="rgba(239,68,68,0.12)", line=dict(width=0), showlegend=False,
-        ))
-        fig_raw.add_trace(go.Scatter(
-            x=x_axis, y=ts_filtered["ConvictionRaw"].clip(upper=0),
-            fill="tozeroy", fillcolor="rgba(16,185,129,0.12)", line=dict(width=0), showlegend=False,
-        ))
-
-        # Color-coded markers with size variation for threshold emphasis
-        conv_colors = []
-        marker_sizes = []
-        for c in ts_filtered["ConvictionRaw"]:
-            if c > 40:
-                conv_colors.append(COLOR_RED)
-                marker_sizes.append(10)  # Large for extreme overbought
-            elif c >= 20:
-                conv_colors.append("rgba(239, 68, 68, 0.75)")
-                marker_sizes.append(8)  # Smaller size at threshold
-            elif c < -40:
-                conv_colors.append(COLOR_GREEN)
-                marker_sizes.append(10)  # Large for extreme oversold
-            elif c <= -20:
-                conv_colors.append("rgba(16, 185, 129, 0.75)")
-                marker_sizes.append(8)  # Smaller size at threshold
-            else:
-                conv_colors.append(COLOR_MUTED)
-                marker_sizes.append(8)  # Medium for neutral zone
-
-        # Main conviction line with markers
-        fig_raw.add_trace(go.Scatter(
-            x=x_axis, y=ts_filtered["ConvictionRaw"], mode="lines+markers", name="Raw Conviction",
-            line=dict(color=COLOR_GOLD, width=2.0),
-            marker=dict(size=marker_sizes, color=conv_colors),
-            hovertemplate="Date: %{x}<br>Conviction: %{y:.1f}<extra></extra>"
-        ))
-
-        # Reference lines at key thresholds
-        fig_raw.add_hline(y=0, line_color="rgba(255,255,255,0.15)", line_width=1)
-        fig_raw.add_hline(y=40, line_dash="dash", line_color="rgba(239,68,68,0.25)", line_width=1)
-        fig_raw.add_hline(y=20, line_dash="dot", line_color="rgba(239,68,68,0.15)", line_width=1)
-        fig_raw.add_hline(y=-20, line_dash="dot", line_color="rgba(16,185,129,0.15)", line_width=1)
-        fig_raw.add_hline(y=-40, line_dash="dash", line_color="rgba(16,185,129,0.25)", line_width=1)
-
-        fig_raw.update_layout(
-            height=350,
-            xaxis_title=None,
-            yaxis_title="Conviction",
-            yaxis=dict(range=[-155, 155], tickfont=dict(size=10)),
-            margin=dict(t=10, l=60, r=20, b=10),
-            showlegend=False,
-        )
-        apply_chart_theme(fig_raw)
-        st.plotly_chart(fig_raw)
-
-    st.markdown("---")
-
-    # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 2: SMOOTHED CONVICTION — Full width (the smoothed, bounded signal)
-    # ══════════════════════════════════════════════════════════════════════════════
-
-    st.markdown("##### Smoothed Conviction \u00b7 Leaky Integrator")
-    st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Leaky integration of raw breadth conviction (unity gain). '
-        'The band widens when raw breadth thrashes around the smoothed line. It is a stability gauge, not a '
-        'confidence interval for the signal.</p>',
-        unsafe_allow_html=True,
-    )
-
-    fig_conv = go.Figure()
-
-    if "ConvictionUpper" in ts_filtered.columns:
-        fig_conv.add_trace(go.Scatter(
-            x=x_axis, y=ts_filtered["ConvictionUpper"],
-            mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip",
-        ))
-        fig_conv.add_trace(go.Scatter(
-            x=x_axis, y=ts_filtered["ConvictionLower"],
-            mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip",
-            fill="tonexty", fillcolor="rgba(255,195,0,0.10)", name="Stability Band",
-        ))
-
-    # Area fills for conviction zones
-    fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionBounded"].clip(lower=0),
-        fill="tozeroy", fillcolor="rgba(239,68,68,0.12)", line=dict(width=0), showlegend=False,
-    ))
-    fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionBounded"].clip(upper=0),
-        fill="tozeroy", fillcolor="rgba(16,185,129,0.12)", line=dict(width=0), showlegend=False,
-    ))
-
-    # Smoothed line
-    fig_conv.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["ConvictionBounded"], mode="lines", name="Smoothed Conviction",
-        line=dict(color=COLOR_GOLD, width=2.5),
-    ))
-
-    for level in (CONVICTION_WEAK, -CONVICTION_WEAK):  # where BUY and SELL begin
-        fig_conv.add_hline(y=level, line_dash="dot", line_color="rgba(255,255,255,0.25)", line_width=1)
-    fig_conv.add_hline(y=0, line_color="rgba(255,255,255,0.15)", line_width=1)
-
-    fig_conv.update_layout(
-        height=350,
-        xaxis_title=None,
-        yaxis_title="Conviction",
-        yaxis=dict(range=[-100, 100], tickfont=dict(size=10)),
-        margin=dict(t=10, l=60, r=20, b=10),
-        showlegend=False,
-    )
-    apply_chart_theme(fig_conv)
-    st.plotly_chart(fig_conv)
-
-    # Interpretation Card (matching Regime Context style)
-    conviction_val = signal["conviction_score"]
-    conviction_upper = signal["conviction_upper"]
-    conviction_lower = signal["conviction_lower"]
-    
-    call, strength, regime = classify_conviction(conviction_val)
-    if call == "HOLD":
-        regime_title = "NEUTRAL ZONE"
-        regime_desc = (f"Smoothed conviction is {conviction_val:+.0f}. Cheap and expensive readings across the "
-                       f"lookbacks roughly cancel, so there is no directional signal.")
-    else:
-        regime_title = f"{strength} {'OVERSOLD' if call == 'BUY' else 'OVERBOUGHT'}"
-        regime_desc = (f"Smoothed conviction is {conviction_val:+.0f}. The gap to fair value has been persistently "
-                       f"{'low' if call == 'BUY' else 'high'} for its own recent history. "
-                       f"{_track_record(performance, call.lower())}")
-
-    confidence_note = (
-        f"Band width {conviction_upper - conviction_lower:.0f} points: how much raw breadth has been jumping around "
-        f"the smoothed line. It says nothing about whether the signal is right."
-    )
-
-    st.markdown(f"""
-    <div class="metric-card" style="padding: 1.25rem;">
-        <h4 style="color: var(--text-muted); font-size: 0.75rem; margin-bottom: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;">{html.escape(regime_title)}</h4>
-        <p style="color: var(--text-secondary); font-size: 0.85rem; line-height: 1.7; margin: 0;">{html.escape(regime_desc)}</p>
-        <p style="color: var(--text-muted); font-size: 0.75rem; line-height: 1.6; margin: 0.75rem 0 0 0; font-style: italic;">{html.escape(confidence_note)}</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 4: MARKET STATE — Category: Regime & Breadth
-    # ══════════════════════════════════════════════════════════════════════════════
-
-    st.markdown("##### Market State")
-
-    # Top row: 3 metric cards (Breadth + Regime)
-    reg_col1, reg_col2, reg_col3 = st.columns(3)
-
-    with reg_col1:
-        _render_metric_card("OVERSOLD BREADTH", f'{signal["oversold_breadth"]:.0f}%', "Lookbacks in undervalued zones",
-                           "success" if signal["oversold_breadth"] > 60 else "neutral")
-
-    with reg_col2:
-        _render_metric_card("OVERBOUGHT BREADTH", f'{signal["overbought_breadth"]:.0f}%', "Lookbacks in overvalued zones",
-                           "danger" if signal["overbought_breadth"] > 60 else "neutral")
-
-    with reg_col3:
-        curr_regime = signal["regime"]
-        regime_short = curr_regime.replace("STRONGLY ", "").replace("OVERSOLD", "OS").replace("OVERBOUGHT", "OB")
-        regime_color = "success" if "OVERSOLD" in curr_regime else "danger" if "OVERBOUGHT" in curr_regime else "neutral"
-        _render_metric_card("CURRENT REGIME", regime_short, f"Gap half-life {signal['ou_half_life']:.0f}d", regime_color)
-
-    st.markdown("")
-
-    # Bottom row: how the whole history splits between regimes
-    total = len(ts)
-    os_total = regime_stats["strongly_oversold"] + regime_stats["oversold"]
-    ob_total = regime_stats["strongly_overbought"] + regime_stats["overbought"]
-    interp_title = "TIME SPENT IN EACH REGIME"
-    interp_text = (
-        f"Over {total:,} observations: oversold {os_total / total:.0%} ({regime_stats['strongly_oversold']} strongly), "
-        f"neutral {regime_stats['neutral'] / total:.0%}, overbought {ob_total / total:.0%} "
-        f"({regime_stats['strongly_overbought']} strongly)."
-    )
-
-    st.markdown(f"""
-    <div class="metric-card" style="padding: 1.25rem;">
-        <h4 style="color: var(--text-muted); font-size: 0.75rem; margin-bottom: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;">{interp_title}</h4>
-        <p style="color: var(--text-secondary); font-size: 0.85rem; line-height: 1.7; margin: 0;">{interp_text}</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 5: MODEL QUALITY — Category: Engine Diagnostics
-    # ══════════════════════════════════════════════════════════════════════════════
-    
-    st.markdown("##### Model Quality")
-    
-    qual_col1, qual_col2, qual_col3, qual_col4 = st.columns(4)
-    
-    with qual_col1:
-        r2_class = "success" if model_stats["r2_oos"] > 0.7 else "warning" if model_stats["r2_oos"] > 0.4 else "danger"
-        _render_metric_card("OOS R²", f"{model_stats['r2_oos']:.3f}", "Walk-forward fit", r2_class)
-
-    with qual_col2:
-        r2_rw = model_stats.get("r2_vs_rw", 0.0)
-        rw_class = "success" if r2_rw > 0.05 else "warning" if r2_rw > -0.05 else "danger"
-        rw_value = f"{r2_rw:+.3f}" if abs(r2_rw) < 100 else f"{r2_rw:+.0f}"
-        _render_metric_card("R² vs RW", rw_value, "Vs random walk", rw_class)
-
-    with qual_col3:
-        h = signal["hurst"]
-        h_label = "MR" if h < 0.40 else "Trend" if h > 0.60 else "RW"
-        h_class = "success" if h < 0.40 else "danger" if h > 0.60 else "neutral"
-        _render_metric_card("DFA Hurst", f"{h:.2f}", h_label, h_class)
-
-    with qual_col4:
-        sp_class = "success" if signal["model_spread"] < 0.5 else "warning" if signal["model_spread"] < 1.5 else "danger"
-        _render_metric_card("Model Spread", f"{signal['model_spread']:.2f}", "Ensemble std dev", sp_class)
-
-    if model_stats.get("r2_vs_rw", 0.0) < 0:
-        st.warning(
-            f"**Fair value tracks the target far less closely than yesterday's value does** "
-            f"(R² vs random walk = {model_stats['r2_vs_rw']:+.1f}). The OOS R² beside it looks high only because "
-            "it is measured against a flat average, which any slow-moving series beats. Read the gap as a "
-            "gauge of relative cheapness, not as a forecast.",
-            icon="⚠️",
-        )
-
-    st.markdown("---")
-
-    # ══════════════════════════════════════════════════════════════════════════════
-    # ROW 6: FAIR VALUE — Category: Valuation Output
-    # ══════════════════════════════════════════════════════════════════════════════
-    
-    st.markdown("##### Actual vs Walk-Forward Fair Value")
-    st.markdown('<p style="color: #888; font-size: 0.85rem;">Out-of-sample ensemble prediction. The blue band is disagreement between the four models; the gold band is the 95% range for the gap if it keeps reverting as it has over the past year.</p>', unsafe_allow_html=True)
-
-    fig = make_subplots(rows=2, cols=1, row_heights=[0.6, 0.4], shared_xaxes=True, vertical_spacing=0.05)
-
-    fig.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["Actual"], mode="lines", name="Actual",
-        line=dict(color=COLOR_GOLD, width=2),
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["FairValue"], mode="lines", name="Fair Value (OOS)",
-        line=dict(color=COLOR_CYAN, width=2, dash="dot"),
-    ), row=1, col=1)
-
-    if "ModelSpread" in ts_filtered.columns:
-        upper = ts_filtered["FairValue"] + ts_filtered["ModelSpread"]
-        lower = ts_filtered["FairValue"] - ts_filtered["ModelSpread"]
-        fig.add_trace(go.Scatter(
-            x=x_axis, y=upper, mode="lines", line=dict(width=0),
-            showlegend=False, hoverinfo="skip",
-        ), row=1, col=1)
-        fig.add_trace(go.Scatter(
-            x=x_axis, y=lower, mode="lines", line=dict(width=0),
-            fill="tonexty", fillcolor="rgba(6,182,212,0.08)",
-            name="Model Disagreement", hoverinfo="skip",
-        ), row=1, col=1)
-
-    bar_colors = [COLOR_GREEN if r < 0 else COLOR_RED for r in ts_filtered["Residual"]]
-    fig.add_trace(go.Bar(
-        x=x_axis, y=ts_filtered["Residual"], name="Residual (OOS)",
-        marker_color=bar_colors, showlegend=False,
-    ), row=2, col=1)
-    fig.add_hline(y=0, line_color=COLOR_GOLD, line_width=1, row=2, col=1)
-
-    if hasattr(engine, "ou_projection") and len(engine.ou_projection) > 0 and pd.api.types.is_datetime64_any_dtype(ts["Date"]):
-        last_date = ts["Date"].iloc[-1]
-        proj_dates = pd.bdate_range(start=last_date, periods=OU_PROJECTION_DAYS + 1)[1:]
-
-        fig.add_trace(go.Scatter(
-            x=proj_dates, y=engine.ou_projection,
-            mode="lines", name="OU Projection",
-            line=dict(color=COLOR_GOLD, width=1.5, dash="dot"), opacity=0.5,
-        ), row=2, col=1)
-
-        if len(engine.ou_projection_upper) > 0:
-            fig.add_trace(go.Scatter(
-                x=proj_dates, y=engine.ou_projection_upper,
-                mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip",
-            ), row=2, col=1)
-            fig.add_trace(go.Scatter(
-                x=proj_dates, y=engine.ou_projection_lower,
-                mode="lines", line=dict(width=0),
-                fill="tonexty", fillcolor="rgba(255,195,0,0.15)",
-                name="95% Range", hoverinfo="skip",
-            ), row=2, col=1)
-
-    fig.update_layout(height=550, legend=dict(orientation="h", yanchor="bottom", y=1.02))
-    fig.update_yaxes(title_text=active_target, row=1, col=1)
-    fig.update_yaxes(title_text="Residual", row=2, col=1)
-    apply_chart_theme(fig)
-    st.plotly_chart(fig)
-
-
-def _render_tab_breadth(ts_filtered, x_axis, x_title) -> None:
-    """Breadth Topology: Conformal zones and extreme distributions."""
-
-    st.markdown("##### Market Breadth")
-    st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Oversold/overbought breadth across lookback windows</p>',
-        unsafe_allow_html=True,
-    )
-
-    fig_zones = go.Figure()
-    fig_zones.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["OversoldBreadth"],
-        fill="tozeroy", fillcolor="rgba(16,185,129,0.15)",
-        line=dict(color=COLOR_GREEN, width=2), name="Oversold",
-    ))
-    fig_zones.add_trace(go.Scatter(
-        x=x_axis, y=ts_filtered["OverboughtBreadth"],
-        fill="tozeroy", fillcolor="rgba(239,68,68,0.15)",
-        line=dict(color=COLOR_RED, width=2), name="Overbought",
-    ))
-    fig_zones.add_hline(y=60, line_dash="dash", line_color="rgba(255,195,0,0.2)", line_width=1)
-    fig_zones.update_layout(
-        height=350,
-        xaxis_title=None,
-        yaxis_title="Breadth %",
-        yaxis=dict(range=[0, 100], tickfont=dict(size=10)),
-        margin=dict(t=10, l=60, r=20, b=10),
-        showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=9)),
-    )
-    apply_chart_theme(fig_zones)
-    st.plotly_chart(fig_zones)
-
-    st.markdown("---")
-    st.markdown("##### Signal Frequency")
-    st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Z-score threshold crossovers (±1σ)</p>',
-        unsafe_allow_html=True,
-    )
-
-    fig_signals = go.Figure()
-    fig_signals.add_trace(go.Bar(
-        x=x_axis, y=ts_filtered["BuySignalBreadth"], name="Buy",
-        marker=dict(color=COLOR_GREEN, opacity=0.8),
-    ))
-    fig_signals.add_trace(go.Bar(
-        x=x_axis, y=-ts_filtered["SellSignalBreadth"], name="Sell",
-        marker=dict(color=COLOR_RED, opacity=0.8),
-    ))
-    fig_signals.update_layout(
-        height=300,
-        xaxis_title=None,
-        yaxis_title="Count",
-        barmode="relative",
-        margin=dict(t=10, l=60, r=20, b=10),
-        showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=9)),
-    )
-    apply_chart_theme(fig_signals)
-    st.plotly_chart(fig_signals)
-
-    st.markdown("---")
-    st.markdown("##### Average Z-Score")
-    st.markdown(
-        '<p style="color: #888; font-size: 0.85rem;">Multi-lookback z-score composite</p>',
-        unsafe_allow_html=True,
-    )
-
-    fig_z = go.Figure()
-    bar_colors = [COLOR_GREEN if z < -1 else COLOR_RED if z > 1 else COLOR_MUTED for z in ts_filtered["AvgZ"]]
-    fig_z.add_trace(go.Bar(x=x_axis, y=ts_filtered["AvgZ"], marker_color=bar_colors, name="Avg Z", opacity=0.8))
-    fig_z.add_hline(y=0, line_color="rgba(255,255,255,0.15)", line_width=1)
-    fig_z.add_hline(y=2, line_dash="dash", line_color="rgba(239,68,68,0.25)", line_width=1)
-    fig_z.add_hline(y=-2, line_dash="dash", line_color="rgba(16,185,129,0.25)", line_width=1)
-    fig_z.update_layout(
-        height=300,
-        xaxis_title=None,
-        yaxis_title="Z-Score",
-        margin=dict(t=10, l=60, r=20, b=10),
-        showlegend=False,
-    )
-    apply_chart_theme(fig_z)
-    st.plotly_chart(fig_z)
-
-    st.markdown("---")
-    st.markdown("##### Current Lookback States")
-
-    for lb in LOOKBACK_WINDOWS:
-        if f"Z_{lb}" not in ts_filtered.columns:
-            continue
-        z = ts_filtered[f"Z_{lb}"].iloc[-1]
-        zone = ts_filtered[f"Zone_{lb}"].iloc[-1]
-        zone_color = COLOR_GREEN if "Under" in zone else COLOR_RED if "Over" in zone else COLOR_MUTED
-        st.markdown(f"""
-        <div style="display: flex; justify-content: space-between; padding: 0.5rem; border-bottom: 1px solid #2A2A2A;">
-            <span style="color: #888; font-size: 0.85rem;">{lb}-Day</span>
-            <span style="color: {zone_color}; font-weight: 600; font-size: 0.85rem;">{zone} ({z:+.2f})</span>
-        </div>
-        """, unsafe_allow_html=True)
-
-
-def _render_tab_data(ts_filtered, ts, active_target) -> None:
-    """Data Table: Time series data with export functionality."""
-    st.markdown(f"##### Time Series Data ({len(ts_filtered)} observations)")
-
-    display_cols = [
-        "Date", "Actual", "FairValue", "Residual", "ModelSpread", "AvgZ",
-        "OversoldBreadth", "OverboughtBreadth", "ConvictionScore", "Regime",
-        "BullishDiv", "BearishDiv",
-    ]
-    display_cols = [c for c in display_cols if c in ts_filtered.columns]
-
-    display_df = ts_filtered[display_cols].copy()
-    rounding = {
-        "AvgZ": 3, "ModelSpread": 3, "FairValue": 2,
-        "Residual": 1, "ConvictionScore": 1, "OversoldBreadth": 1, "OverboughtBreadth": 1,
-    }
-    for col, decimals in rounding.items():
-        if col in display_df.columns:
-            display_df[col] = display_df[col].round(decimals)
-
-    if "BullishDiv" in display_df.columns:
-        display_df["BullishDiv"] = display_df["BullishDiv"].apply(lambda x: "🟢" if x else "")
-    if "BearishDiv" in display_df.columns:
-        display_df["BearishDiv"] = display_df["BearishDiv"].apply(lambda x: "🔴" if x else "")
-
-    st.dataframe(display_df, hide_index=True, height=500)
-
-    csv_data = ts.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "📥 Download Full CSV", csv_data,
-        f"aarambh_{active_target}_{datetime.now().strftime('%Y%m%d')}.csv", "text/csv",
-    )
-
-
-def _render_tab_ml_diagnostics(engine, ts, signal, performance) -> None:
-    """ML Diagnostics: gap dynamics, predictor weights and the signal track record."""
-
-    st.markdown("##### Gap Dynamics")
-
-    adf, kpss_p = signal["adf_pvalue"], signal["kpss_pvalue"]
-    show_p = lambda p: f"{p:.3f}" if np.isfinite(p) else "N/A"
-    ou_col1, ou_col2, ou_col3 = st.columns(3)
-    with ou_col1:
-        _render_metric_card("Gap Half-Life", f"{signal['ou_half_life']:.0f}d",
-                            f"Past year · {signal['ou_half_life_full']:.0f}d over full history", "primary")
-    with ou_col2:
-        _render_metric_card("ADF p-value", show_p(adf), "Low = gap reverts", "success" if adf < 0.05 else "danger")
-    with ou_col3:
-        _render_metric_card("KPSS p-value", show_p(kpss_p), "High = no drift detected",
-                            "success" if kpss_p > 0.05 else "danger")
-
-    st.markdown("")
-    stationarity = "stationary ✅" if adf < 0.05 and kpss_p > 0.05 else "mixed or non-stationary ⚠️"
-    speed = "in line with ✅" if signal["theta_stable"] else "more than 2× away from ⚠️"
-    st.markdown(f"**Gap:** {stationarity} | **Current reversion speed:** {speed} its full history")
-
-    st.markdown("---")
-    st.markdown("##### Feature Impact")
-    st.markdown('<p style="color: #888; font-size: 0.85rem;">Share of the ensemble\'s standardised coefficients. '
-                'Correlated predictors split weight arbitrarily between them.</p>', unsafe_allow_html=True)
-
-    impacts = engine.latest_feature_impacts
-    if impacts:
-        fig_imp = go.Figure(go.Bar(
-            x=list(impacts.values())[::-1], y=list(impacts)[::-1], orientation="h",
-            marker=dict(color=COLOR_CYAN, opacity=0.8), hovertemplate="%{y}: %{x:.1f}%<extra></extra>",
-        ))
-        fig_imp.update_layout(height=max(280, len(impacts) * 32), xaxis_title="Contribution %", showlegend=False)
-        apply_chart_theme(fig_imp)
-        st.plotly_chart(fig_imp)
-
-        history = engine.get_feature_impact_history()
-        history.insert(0, "Refit Date", ts["Date"].to_numpy()[history.pop("index").to_numpy()])
-        if pd.api.types.is_datetime64_any_dtype(history["Refit Date"]):
-            history["Refit Date"] = history["Refit Date"].dt.date
-        st.markdown("###### Impact History (last 10 refits)")
-        st.dataframe(history.tail(10).round(1), hide_index=True, height=200)
-    else:
-        st.info("Feature impact data not available for current configuration.")
-
-    st.markdown("---")
-    on_returns = record_basis(performance) == "benchmark return"
-    st.markdown("##### Signal Track Record vs Buy-and-Hold" if on_returns
-                else "##### Signal Track Record (forward change in target)")
-    st.markdown(
-        '<p style="color: #888;"><strong>Excess</strong> is the average after a signal minus the average over all '
-        'days, signed so positive means the signal was right. Entry is at the next close. <strong>Episodes</strong> '
-        'counts separate signal runs: the real sample size. <strong>p</strong> is the share of placebo signals with '
-        'the same clustering that did at least as well; <strong>adjusted p</strong> allows for testing six things at '
-        'once, and only below 0.05 counts as evidence. No transaction costs.</p>',
-        unsafe_allow_html=True,
-    )
-    if not on_returns:
-        st.warning(
-            "No benchmark column selected, so these are forward changes in the **target**, not returns. "
-            "A PE falls on an earnings upgrade with price unchanged, so this does not establish that signals "
-            "say anything about the index.",
-            icon="⚠️",
-        )
-
-    rows = []
-    for period in FORWARD_HORIZONS:
-        for label, side in (("🟢 BUY", "buy"), ("🔴 SELL", "sell"), ("BUY, simple rule", "simple")):
-            r = performance[period][side]
-            has = r["count"] > 0
-            rows.append({
-                "Horizon": f"{period} days",
-                "Signal": label,
-                "Hold Throughout": f"{performance[period]['bench_avg']:+.2f}%",
-                "After Signal": f"{r['avg']:+.2f}%" if has else "N/A",
-                "Excess": f"{r['excess']:+.2f}%" if has else "N/A",
-                "p": f"{r['p_value']:.3f}" if has else "N/A",
-                "Adjusted p": f"{r['p_adjusted']:.2f}" if has and "p_adjusted" in r else "—",
-                "Episodes": r["episodes"],
-                "Signal Days": r["count"],
-            })
-    st.dataframe(pd.DataFrame(rows), hide_index=True)
-
-    reliable = [
-        f"{side.upper()} at {h} days" for h in FORWARD_HORIZONS for side in ("buy", "sell")
+def reliable_signals(performance: dict) -> list[str]:
+    """Signals whose record survives the correction for multiple tests."""
+    return [
+        f"{side.upper()} over {h} days" for h in FORWARD_HORIZONS for side in ("buy", "sell")
         if performance[h][side]["p_adjusted"] < 0.05 and performance[h][side]["excess"] > 0
     ]
-    last = performance[FORWARD_HORIZONS[-1]]
-    beats_simple = last["buy"]["excess"] > last["simple"]["excess"]
-    st.info(
-        ("**Reliable on this data:** " + ", ".join(reliable) + ". " if reliable else
-         "**No signal has a statistically reliable edge on this data.** ")
-        + f"The *simple rule* row uses no model at all, only the target against its own trailing average. At "
-          f"{FORWARD_HORIZONS[-1]} days its BUY excess is {last['simple']['excess']:+.2f}% against the model's "
-          f"{last['buy']['excess']:+.2f}%"
-        + (". A small gap between them means the model is adding little." if beats_simple
-           else ", so the model is not adding value there."),
-        icon="ℹ️",
+
+
+def _render_header(signal: dict, performance: dict, target: str, benchmark: str, as_of, n_features: int) -> None:
+    """The answer: the call, the numbers behind it, and how far to trust it."""
+    esc = html.escape
+    name, call, score = esc(friendly(target)), signal["signal"], signal["conviction_score"]
+    actual, fair = signal["actual"], signal["fair_value"]
+    gap = actual - fair
+    pct = f"{abs(gap / fair):.1%}" if abs(fair) > 1e-9 else f"{abs(gap):.2f}"
+    side = "below" if gap < 0 else "above"
+
+    n = len(LOOKBACK_WINDOWS)
+    cheap = round(signal["oversold_breadth"] / 100 * n)
+    dear = round(signal["overbought_breadth"] / 100 * n)
+    found = [f"{k} of {n} lookbacks find it unusually {word}" for k, word in ((cheap, "cheap"), (dear, "expensive")) if k]
+    lookbacks = " and ".join(found) if found else f"None of the {n} lookbacks finds that unusual"
+    threshold = (
+        f"A signal needs conviction beyond ±{CONVICTION_WEAK}." if call == "HOLD"
+        else f"Conviction is past the {'−' if call == 'BUY' else '+'}{CONVICTION_WEAK} line ({signal['strength'].lower()} signal)."
+    )
+    divergence = " ".join(
+        f"A {word} divergence was confirmed in the last {DIVERGENCE_RECENT_ROWS} days."
+        for word, seen in (("bullish", signal["has_bullish_div"]), ("bearish", signal["has_bearish_div"])) if seen
+    )
+
+    works = reliable_signals(performance)
+    rival = f"holding {esc(benchmark)}" if benchmark != "None" else f"the average move in {name}"
+    evidence = (
+        f"<b>Reliable so far:</b> {', '.join(works)}, compared with {rival}. See Track record."
+        if works else
+        f"<b>Read this as a gauge, not a trade.</b> Past BUY and SELL signals have not reliably beaten {rival}. See Track record."
+    )
+
+    figures = "".join(
+        f'<div><div class="eyebrow">{key}{label}</div><div class="v">{value}</div></div>'
+        for key, label, value in (
+            (f'<span class="key" style="background:{COLOR_ACTUAL}"></span>', "Actual", f"{actual:,.2f}"),
+            (f'<span class="key" style="background:{COLOR_FAIR}"></span>', "Fair value", f"{fair:,.2f}"),
+            ("", "Gap", f"{gap:+,.2f}".replace("-", "−")),
+        )
+    )
+    position = min(max((score + 100) / 2, 1), 99)
+    label_at = min(max(position, 18), 82)
+
+    st.markdown(
+        f'<div class="topline"><span><b>AARAMBH</b> &nbsp;{name}</span>'
+        f'<span>{_when(as_of)} · {n_features} predictors · settings in the sidebar</span></div>'
+        f'<div class="hero"><div>'
+        f'<div class="eyebrow">Signal</div>'
+        f'<div class="call"><span class="dot {call}"></span>{call}</div>'
+        f'<p>{name} is <b>{pct} {side}</b> its fair value. {lookbacks}.</p>'
+        f'<p style="color:var(--muted)">{threshold} {divergence}</p>'
+        f'</div><div>'
+        f'<div class="figures">{figures}</div>'
+        f'<div class="scale" role="img" aria-label="Conviction {score:+.0f} on a scale from minus 100, cheap, to plus 100, expensive">'
+        f'<span style="left:{label_at:.1f}%">Conviction {score:+.0f}</span><i style="left:{position:.1f}%"></i></div>'
+        f'<div class="scale-ends"><span>Cheap · BUY</span><span>HOLD</span><span>SELL · Expensive</span></div>'
+        f'</div><div class="evidence">{evidence}</div></div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown("")
+
+
+def _render_valuation(ts: pd.DataFrame, target: str) -> None:
+    """One chart on one time axis, following the signal from price to conviction."""
+    choice = st.segmented_control(
+        "Period", list(TIMEFRAMES), default="1Y", key="timeframe", label_visibility="collapsed",
+    ) or "1Y"
+    offset, rows = TIMEFRAMES[choice]
+    if offset is None:
+        view = ts
+    elif pd.api.types.is_datetime64_any_dtype(ts["Date"]):
+        view = ts[ts["Date"] >= ts["Date"].max() - offset]
+    else:
+        view = ts.tail(rows)
+
+    x, name = view["Date"], html.escape(friendly(target))
+    lookbacks = [lb for lb in LOOKBACK_WINDOWS if f"Z_{lb}" in view.columns]
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.075,
+                        row_heights=[0.36, 0.2, 0.2, 0.24])
+
+    # 1. Actual against fair value
+    fig.add_trace(go.Scatter(x=x, y=view["FairValue"], line=dict(color=COLOR_FAIR, width=1.5),
+                             name="Fair value", hovertemplate="%{y:.2f}"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=view["Actual"], line=dict(color=COLOR_ACTUAL, width=2),
+                             name="Actual", hovertemplate="%{y:.2f}"), row=1, col=1)
+
+    # 2. The gap
+    for values, colour in ((view["Residual"].clip(upper=0), CHEAP_FILL), (view["Residual"].clip(lower=0), EXPENSIVE_FILL)):
+        fig.add_trace(go.Scatter(x=x, y=values, fill="tozeroy", fillcolor=colour, line=dict(width=0),
+                                 hoverinfo="skip"), row=2, col=1)
+    fig.add_trace(go.Scatter(x=x, y=view["Residual"], line=dict(color=COLOR_TEXT, width=1),
+                             name="Gap", hovertemplate="%{y:+.2f}"), row=2, col=1)
+    fig.add_hline(y=0, line=dict(color="#5A5A5A", width=1), row=2, col=1)
+
+    # 3. How unusual each lookback finds it
+    z = np.vstack([view[f"Z_{lb}"].to_numpy() for lb in lookbacks])
+    state = np.select([np.isnan(z), z <= -Z_EXTREME, z <= -Z_THRESHOLD, z <= Z_THRESHOLD, z <= Z_EXTREME],
+                      [np.nan, -2, -1, 0, 1], default=2)
+    steps = [(edge, colour) for i, (_, colour) in enumerate(ZONE_SCALE) for edge in (i / 5, (i + 1) / 5)]
+    fig.add_trace(go.Heatmap(
+        x=x, y=[f"{lb}d" for lb in lookbacks], z=state, customdata=z, zmin=-2.5, zmax=2.5,
+        colorscale=steps, showscale=False, ygap=2, hoverongaps=False,
+        hovertemplate="%{x|%d %b %Y}<br>%{y} lookback: %{customdata:+.2f}σ<extra></extra>",
+    ), row=3, col=1)
+
+    # 4. Smoothed conviction, filled only where it crosses into a signal
+    score = view["ConvictionBounded"]
+    for line, values, colour in ((-CONVICTION_WEAK, score.clip(upper=-CONVICTION_WEAK), CHEAP_FILL),
+                                 (CONVICTION_WEAK, score.clip(lower=CONVICTION_WEAK), EXPENSIVE_FILL)):
+        fig.add_trace(go.Scatter(x=x, y=np.full(len(view), line), hoverinfo="skip",
+                                 line=dict(color=COLOR_MUTED, width=1.5, dash="6px,4px")), row=4, col=1)
+        fig.add_trace(go.Scatter(x=x, y=values, fill="tonexty", fillcolor=colour, line=dict(width=0),
+                                 hoverinfo="skip"), row=4, col=1)
+    fig.add_trace(go.Scatter(x=x, y=score, line=dict(color=COLOR_TEXT, width=2), name="Conviction",
+                             hovertemplate="%{y:+.0f}"), row=4, col=1)
+
+    apply_chart_theme(fig)
+    swatch = lambda colour: f'<span style="color:{colour}">━</span>'
+    titles = (
+        f"<b>{name}</b>   {swatch(COLOR_ACTUAL)} actual   {swatch(COLOR_FAIR)} fair value",
+        "<b>Gap</b>   actual minus fair value",
+        "<b>How unusual is the gap?</b>   by lookback",
+        f"<b>Conviction</b>   BUY below −{CONVICTION_WEAK}, SELL above +{CONVICTION_WEAK}",
+    )
+    for row, title in enumerate(titles, start=1):
+        top = fig.layout["yaxis" if row == 1 else f"yaxis{row}"].domain[1]
+        fig.add_annotation(text=title, x=0, y=top, xref="paper", yref="paper", yshift=4, showarrow=False,
+                           xanchor="left", yanchor="bottom", font=dict(size=13, color=COLOR_TEXT))
+    reach = max(45, float(np.nanmax(np.abs(score))) * 1.1)
+    fig.update_yaxes(range=[-reach, reach], tickvals=[-80, -60, -40, -20, 0, 20, 40, 60, 80], row=4, col=1)
+    fig.update_yaxes(showgrid=False, autorange="reversed", row=3, col=1)
+    fig.update_xaxes(showgrid=False, showspikes=True, spikemode="across", spikethickness=1,
+                     spikedash="solid", spikecolor="#6E6E6E")
+    fig.update_layout(height=860, hovermode="x unified")
+    _show_chart(fig, "valuation")
+
+    swatches = "".join(f'<span><i style="background:{c}"></i>{label}</span>' for label, c in ZONE_SCALE)
+    st.markdown(f'<div class="swatches"><span>Lookback colours:</span>{swatches}</div>', unsafe_allow_html=True)
+    with st.expander("How to read this"):
+        st.markdown(
+            "Read it top to bottom. The model estimates a **fair value** from the predictors. The **gap** is how far "
+            "the actual value sits from it. Each **lookback** asks whether today's gap is unusual next to its own "
+            "last 5, 10, 20, 50 or 100 days. **Conviction** averages those answers over roughly the last two "
+            f"weeks, and crossing ±{CONVICTION_WEAK} gives a signal.\n\n"
+            "The lookbacks share data, so all five agreeing is much weaker than five separate confirmations."
+        )
+
+
+def _track_record_chart(performance: dict) -> go.Figure:
+    """Each signal's advantage against the range luck alone would produce."""
+    fig, order, reach = go.Figure(), [], 0.5
+    groups = (("BUY", "buy", COLOR_CHEAP), ("SELL", "sell", COLOR_EXPENSIVE), ("Simple rule", "simple", COLOR_FAIR))
+    for label, side, colour in groups:
+        rows = [performance[h][side] for h in FORWARD_HORIZONS]
+        names = [f"{label}, {h} days" for h in FORWARD_HORIZONS]
+        limits = [r["luck_limit"] if np.isfinite(r["luck_limit"]) else 0 for r in rows]
+        excess = [r["excess"] if r["count"] else np.nan for r in rows]
+        reach = max([reach, *limits, *(abs(e) for e in excess if np.isfinite(e))])
+        order += names
+        fig.add_trace(go.Bar(y=names, x=[2 * v for v in limits], base=[-v for v in limits], orientation="h",
+                             width=0.5, marker=dict(color="#3A3A3A", cornerradius=4), hoverinfo="skip"))
+        fig.add_trace(go.Scatter(
+            y=names, x=excess, mode="markers",
+            marker=dict(size=12, color=colour, line=dict(color=COLOR_SURFACE, width=2)),
+            customdata=[[v, r["episodes"]] for v, r in zip(limits, rows, strict=True)],
+            hovertemplate="%{y}: %{x:+.2f}<br>Luck reaches ±%{customdata[0]:.2f}<br>%{customdata[1]} episodes<extra></extra>",
+        ))
+        for name, value in zip(names, excess, strict=True):
+            fig.add_annotation(x=1, xref="paper", y=name, xanchor="right", showarrow=False,
+                               text="no signals" if np.isnan(value) else f"{value:+.2f}",
+                               font=dict(size=13, color=COLOR_TEXT))
+    apply_chart_theme(fig)
+    fig.add_vline(x=0, line=dict(color="#6E6E6E", width=1), layer="below")
+    # The extra width on the right is the column of values.
+    fig.update_xaxes(range=[-reach * 1.1, reach * 1.75], tickvals=[t for t in range(-20, 21) if abs(t) <= reach * 1.1],
+                     title=dict(text="Percentage points vs average", font=dict(size=12)))
+    fig.update_yaxes(showgrid=False, categoryorder="array", categoryarray=order[::-1])
+    fig.update_layout(height=400, margin=dict(t=16))
+    return fig
+
+
+def _render_track_record(ts: pd.DataFrame, performance: dict, target: str, benchmark: str) -> None:
+    """Did past signals work, by how much, and could it have been luck?"""
+    on_returns = record_basis(performance) == "benchmark return"
+    measured = friendly(benchmark) if on_returns else friendly(target)
+    last = FORWARD_HORIZONS[-1]
+    model, simple = performance[last]["buy"], performance[last]["simple"]
+    works = reliable_signals(performance)
+
+    st.markdown("##### " + (f"Reliable: {', '.join(works)}" if works else "No signal has reliably worked"))
+    lead = (
+        f"In the {last} days after a BUY signal, {html.escape(measured)} did {abs(model['excess']):.2f} percentage points "
+        f"{'better' if model['excess'] >= 0 else 'worse'} than its usual {last}-day move, over {model['episodes']} separate episodes. "
+        if model["count"] else "There are no past BUY signals to measure. "
+    )
+    if simple["count"]:
+        lead += (f"A simple rule with no model in it did {abs(simple['excess']):.2f} "
+                 f"{'better' if simple['excess'] >= 0 else 'worse'}.")
+    st.markdown(f'<p class="lead">{lead}</p>', unsafe_allow_html=True)
+    if not on_returns:
+        st.warning("No benchmark is selected, so this measures moves in the target, not returns. A PE falls when "
+                   "earnings rise even if the price does not move. Pick a benchmark in the sidebar.", icon="⚠️")
+
+    _show_chart(_track_record_chart(performance), "track_record")
+    st.markdown(
+        '<p class="note">Dots: average advantage after a signal, with positive meaning the signal was right. '
+        'Grey bars: how far luck alone can take it. '
+        '<b>A dot inside its grey bar is not evidence.</b> The simple rule buys when the target is well under its '
+        'own trailing average.</p>',
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("Exact figures and how this is tested"):
+        rows = []
+        for h in FORWARD_HORIZONS:
+            for label, side in (("BUY", "buy"), ("SELL", "sell"), ("Simple rule", "simple")):
+                r, has = performance[h][side], performance[h][side]["count"] > 0
+                rows.append({
+                    "Signal": label, "Days ahead": h,
+                    "Average, all days": performance[h]["bench_avg"],
+                    "Average after signal": r["avg"] if has else None,
+                    "Advantage": r["excess"] if has else None,
+                    "p": r["p_value"] if has else None,
+                    "Adjusted p": r.get("p_adjusted") if has else None,
+                    "Episodes": r["episodes"], "Signal days": r["count"],
+                })
+        percent = st.column_config.NumberColumn(format="%+.2f%%")
+        st.dataframe(
+            pd.DataFrame(rows), hide_index=True, use_container_width=True,
+            column_config={
+                "Average, all days": percent, "Average after signal": percent, "Advantage": percent,
+                "p": st.column_config.NumberColumn(format="%.3f"),
+                "Adjusted p": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+        st.markdown(
+            "Entry is at the close of the day **after** the signal. Signals cluster, so days are grouped into "
+            "**episodes**, which are the real sample size. The whole signal history is then slid along the return "
+            "history to every other position. Each position is a placebo with the same clustering and no information, "
+            "and **p** is the share of placebos that did at least as well. **Adjusted p** allows for running six "
+            "tests at once; below 0.05 counts as evidence. Trading costs are not included."
+        )
+
+    st.markdown("##### Past episodes")
+    st.markdown(f'<p class="note">Signal days at most {last} trading days apart are grouped. The last column follows '
+                f'{html.escape(measured)} for {last} trading days, starting the day after the first signal.</p>',
+                unsafe_allow_html=True)
+    ahead = ts[f"{'FwdRet_' if on_returns else 'FwdChg_'}{last}"].to_numpy()
+    episodes = [e for e in signal_episodes(ts["ConvictionBounded"].to_numpy()) if e["start"] >= PERFORMANCE_BURN_IN]
+    if not episodes:
+        st.caption("No signals yet.")
+        return
+    dates = ts["Date"].dt.date if pd.api.types.is_datetime64_any_dtype(ts["Date"]) else ts["Date"]
+    outcome = f"{measured}, next {last} days"
+    table = pd.DataFrame([{
+        "Signal": e["signal"], "First day": dates.iloc[e["start"]], "Last day": dates.iloc[e["end"]],
+        "Signal days": e["days"], f"{friendly(target)} at start": ts["Actual"].iloc[e["start"]],
+        outcome: ahead[e["start"]],
+    } for e in reversed(episodes)])
+    st.dataframe(
+        table, hide_index=True, use_container_width=True, height=min(38 + 35 * len(table), 420),
+        column_config={
+            outcome: st.column_config.NumberColumn(format="%+.2f%%", help="Blank until enough days have passed."),
+            f"{friendly(target)} at start": st.column_config.NumberColumn(format="%.2f"),
+        },
     )
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# MAIN APPLICATION
-# ══════════════════════════════════════════════════════════════════════════════
+def _render_model(engine: FairValueEngine, ts: pd.DataFrame, signal: dict, stats_: dict, target: str) -> None:
+    """What drives fair value, how good the model is, and how the gap behaves."""
+    st.markdown("##### What drives fair value now")
+    st.markdown('<p class="note">Share of the weight across all four models at the latest refit. Related predictors, '
+                'such as the yields, split weight between them somewhat arbitrarily, so read groups rather than '
+                'single bars.</p>', unsafe_allow_html=True)
+    impacts = dict(reversed(engine.latest_feature_impacts.items()))
+    if impacts:
+        fig = go.Figure(go.Bar(
+            x=list(impacts.values()), y=[html.escape(friendly(c)) for c in impacts], orientation="h", width=0.55,
+            text=[f"{v:.0f}%" for v in impacts.values()], textposition="outside",
+            textfont=dict(color=COLOR_TEXT), cliponaxis=False,
+            marker=dict(color=COLOR_FAIR, cornerradius=4), hovertemplate="%{y}: %{x:.1f}%<extra></extra>",
+        ))
+        apply_chart_theme(fig)
+        fig.update_xaxes(visible=False, range=[0, max(impacts.values()) * 1.1])
+        fig.update_yaxes(showgrid=False)
+        fig.update_layout(height=60 + 28 * len(impacts), margin=dict(t=12, r=40))
+        _show_chart(fig, "drivers")
+    else:
+        st.caption("No predictor had enough history to be used.")
+
+    st.markdown("##### How good is it?")
+    name = html.escape(friendly(target))
+    adf, kpss_p, hurst = signal["adf_pvalue"], signal["kpss_pvalue"], signal["hurst"]
+    p_text = lambda p: "n/a" if not np.isfinite(p) else "<0.001" if p < 0.001 else f"{p:.3f}"
+    settles = (
+        "Could not be tested." if not (np.isfinite(adf) and np.isfinite(kpss_p))
+        else "Yes. Both tests agree the gap returns to a stable level." if adf < 0.05 < kpss_p
+        else "Unclear. The two tests do not agree." if adf < 0.05 or kpss_p > 0.05
+        else "No. The gap appears to drift."
+    )
+    checks = (
+        ("Typical miss", f"{stats_['mae_oos']:.2f}", f"Average distance between fair value and actual {name}."),
+        ("Against yesterday's value", f"{stats_['r2_vs_rw']:+.1f}",
+         f"Below zero means yesterday's {name} was the closer guide, so fair value is not a forecast."
+         if stats_["r2_vs_rw"] < 0 else f"Above zero means fair value is closer than yesterday's {name}."),
+        ("Out-of-sample R²", f"{stats_['r2_oos']:.2f}", "Compared with a flat average, which any slow-moving series beats. Easy to over-read."),
+        ("Model disagreement today", f"{signal['model_spread']:.2f}", "Spread between the four models."),
+        ("Time to close half the gap", f"{signal['ou_half_life']:.0f} days",
+         f"Over the past year. {signal['ou_half_life_full']:.0f} days over the full history."),
+        ("Does the gap settle back?", f"ADF {p_text(adf)}, KPSS {p_text(kpss_p)}", settles),
+        ("Do moves in the gap reverse?", f"Hurst {hurst:.2f}",
+         "They tend to reverse." if hurst < 0.4 else "They tend to persist." if hurst > 0.6 else "Close to random."),
+    )
+    body = "".join(f"<tr><td>{a}</td><td>{b}</td><td>{c}</td></tr>" for a, b, c in checks)
+    st.markdown(f'<table class="checks"><thead><tr><th>Check</th><th>Result</th><th>What it means</th></tr></thead>'
+                f'<tbody>{body}</tbody></table>', unsafe_allow_html=True)
+    st.markdown("")
+
+    if pd.api.types.is_datetime64_any_dtype(ts["Date"]):
+        st.markdown("##### Where the gap would go from here")
+        st.markdown(f'<p class="note">If it keeps behaving as it has over the past year. The band covers 95% of '
+                    f'outcomes. This is the gap, not {name} or the index.</p>', unsafe_allow_html=True)
+        recent = ts.tail(126)
+        ahead = pd.bdate_range(start=ts["Date"].iloc[-1], periods=OU_PROJECTION_DAYS + 1)[1:]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=ahead, y=engine.ou_projection_upper, line=dict(width=0), hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=ahead, y=engine.ou_projection_lower, line=dict(width=0), fill="tonexty",
+                                 fillcolor="rgba(196,199,204,0.12)", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=recent["Date"], y=recent["Residual"], line=dict(color=COLOR_TEXT, width=2),
+                                 name="Gap", hovertemplate="%{y:+.2f}"))
+        fig.add_trace(go.Scatter(x=ahead, y=engine.ou_projection, line=dict(color=COLOR_FAIR, width=2, dash="dot"),
+                                 name="Expected gap", hovertemplate="%{y:+.2f}"))
+        fig.add_hline(y=0, line=dict(color="#5A5A5A", width=1))
+        apply_chart_theme(fig)
+        fig.update_layout(height=280, hovermode="x unified")
+        _show_chart(fig, "projection")
+
+
+def _render_data(ts: pd.DataFrame, target: str) -> None:
+    """Rows, newest first, and the full export."""
+    columns = {
+        "Date": "Date", "Actual": friendly(target), "FairValue": "Fair value", "Residual": "Gap",
+        "AvgZ": "Average z-score", "OversoldBreadth": "Lookbacks cheap", "OverboughtBreadth": "Lookbacks expensive",
+        "ConvictionBounded": "Conviction",
+    }
+    table = ts[list(columns)].iloc[::-1].copy()
+    if pd.api.types.is_datetime64_any_dtype(table["Date"]):
+        table["Date"] = table["Date"].dt.date
+    table.insert(1, "Signal", [classify_conviction(s)[0] for s in table["ConvictionBounded"]])
+    number, share = st.column_config.NumberColumn(format="%.2f"), st.column_config.NumberColumn(format="%.0f%%")
+
+    left, right = st.columns([3, 1], vertical_alignment="bottom")
+    left.markdown(f'<p class="note" style="margin:0">{len(ts):,} rows, newest first. The download has every computed '
+                  f'column.</p>', unsafe_allow_html=True)
+    right.download_button(
+        "Download CSV", ts.to_csv(index=False).encode("utf-8"),
+        f"aarambh_{re.sub(r'[^A-Za-z0-9_-]+', '_', target)}_{datetime.now():%Y%m%d}.csv", "text/csv",
+        use_container_width=True,
+    )
+    st.dataframe(
+        table.rename(columns=columns), hide_index=True, use_container_width=True, height=560,
+        column_config={
+            friendly(target): number, "Fair value": number, "Gap": st.column_config.NumberColumn(format="%+.2f"),
+            "Average z-score": st.column_config.NumberColumn(format="%+.2f"),
+            "Lookbacks cheap": share, "Lookbacks expensive": share,
+            "Conviction": st.column_config.NumberColumn(format="%+.0f"),
+        },
+    )
+
+
+def _render_start() -> None:
+    """First screen: what this is, and the one thing to do."""
+    _, middle, _ = st.columns([1, 4, 1])
+    with middle:
+        st.markdown(
+            '<div class="topline"><span><b>AARAMBH</b> &nbsp;आरंभ</span></div>'
+            '<h2 style="padding:0;margin:0 0 .5rem">Is the market cheap or expensive for current conditions?</h2>'
+            '<p class="lead">Aarambh estimates what the NIFTY 50 PE should be, given interest rates, market breadth '
+            'and related ratios, then shows how unusual the difference is.</p>',
+            unsafe_allow_html=True,
+        )
+        with st.container(border=True):
+            source = st.radio("Data source", ["Google Sheet", "Upload a file"], horizontal=True)
+            uploaded_file, sheet_url = None, ""
+            if source == "Upload a file":
+                uploaded_file = st.file_uploader("CSV or Excel file", type=["csv", "xlsx"])
+            else:
+                sheet_url = st.text_input("Sheet link (anyone with the link must be able to view it)",
+                                          value=get_default_sheet_url()).strip()
+
+            # Data enters the session only here, so choosing a file or editing the link
+            # never starts an analysis by itself.
+            if st.button("Run Analysis", type="primary", disabled=not (uploaded_file or sheet_url)):
+                error = None
+                with st.spinner("Loading data..."):
+                    if uploaded_file:
+                        label = uploaded_file.name
+                        try:
+                            reader = pd.read_csv if label.lower().endswith(".csv") else pd.read_excel
+                            df = coerce_numeric_text(reader(uploaded_file))
+                        except Exception as e:  # any malformed file ends up here
+                            df, error = None, str(e)
+                    else:
+                        label = "Google Sheet"
+                        df, error = load_google_sheet(sheet_url)
+                if error:
+                    st.error(f"Could not load the data: {error}")
+                else:
+                    st.session_state["data"] = df
+                    st.session_state["data_label"] = f"{label} ({len(df):,} rows)"
+                    st.rerun()
+            st.caption("The first run takes up to a minute. After that, results load at once.")
+
+        st.markdown(
+            '<div class="steps">'
+            '<div><b>Where are we now?</b>Actual value, fair value, and a BUY, HOLD or SELL reading.</div>'
+            '<div><b>How did we get here?</b>The gap to fair value over time, across five lookbacks.</div>'
+            '<div><b>Should I believe it?</b>What the index did after every past signal, tested against luck.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        _render_footer()
+
+
+def _render_footer() -> None:
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    st.markdown("")
+    st.caption(f"© {now.year} {PRODUCT_NAME} · {COMPANY} · v{VERSION} · {now:%d %b %Y, %H:%M} IST · Not investment advice")
+
 
 ACTIVE_CONFIG_KEYS = ("active_target", "active_date", "active_benchmark", "active_features")
 
@@ -2336,68 +1961,17 @@ def _active_configuration(df: pd.DataFrame, numeric_cols: list[str], all_cols: l
     return {name: state[f"active_{name}"] for name in ("target", "date", "benchmark", "features")}
 
 
+def _reset() -> None:
+    """Runs before the rerun, so nothing from the old analysis is drawn again."""
+    load_google_sheet.clear()
+    for key in ("data", "data_label", *ACTIVE_CONFIG_KEYS):
+        st.session_state.pop(key, None)
+
+
 def main() -> None:
-    # ── Sidebar: Data Source ──────────────────────────────────────────────
-    with st.sidebar:
-        st.markdown("""
-        <div style="text-align: center; padding: 1rem 0; margin-bottom: 1rem;">
-            <div style="font-size: 1.75rem; font-weight: 800; color: #FFC300;">AARAMBH</div>
-            <div style="color: #888888; font-size: 0.75rem; margin-top: 0.25rem;">आरंभ | Fair Value Breadth</div>
-        </div>
-        """, unsafe_allow_html=True)
-        st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="sidebar-title">📁 Data Source</div>', unsafe_allow_html=True)
-        # Data enters the session only through Run Analysis, so choosing a file or
-        # editing the URL never starts an analysis by itself.
-        if "data" in st.session_state:
-            st.caption(f"Loaded: {st.session_state['data_label']}")
-            if st.button("🔄 Reset Analysis", type="secondary",
-                         help="Unload the data and fetch a fresh copy on the next run."):
-                load_google_sheet.clear()
-                for key in ("data", "data_label", *ACTIVE_CONFIG_KEYS):
-                    st.session_state.pop(key, None)
-                st.rerun()
-        else:
-            data_source = st.radio(
-                "Source", ["📊 Google Sheets", "📤 Upload"],
-                horizontal=True, label_visibility="collapsed",
-            )
-            uploaded_file, sheet_url = None, ""
-            if data_source == "📤 Upload":
-                uploaded_file = st.file_uploader("CSV/Excel", type=["csv", "xlsx"], label_visibility="collapsed")
-            else:
-                sheet_url = st.text_input("Sheet URL", value=get_default_sheet_url(),
-                                          label_visibility="collapsed").strip()
-
-            if st.button("🚀 Run Analysis", type="primary", disabled=not (uploaded_file or sheet_url)):
-                error = None
-                with st.spinner("Loading data..."):
-                    if uploaded_file:
-                        label = uploaded_file.name
-                        try:
-                            reader = pd.read_csv if label.lower().endswith(".csv") else pd.read_excel
-                            df = coerce_numeric_text(reader(uploaded_file))
-                        except Exception as e:  # any malformed file ends up here
-                            df, error = None, str(e)
-                    else:
-                        label = "Google Sheet"
-                        df, error = load_google_sheet(sheet_url)
-                if error:
-                    st.error(f"Could not load the data: {error}")
-                else:
-                    st.session_state["data"] = df
-                    st.session_state["data_label"] = f"{label} ({len(df):,} rows)"
-                    st.rerun()
-
-        st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-
-    # ── Landing page when no data loaded ──────────────────────────────────
     df = st.session_state.get("data")
     if df is None:
-        _render_header()
-        _render_landing_page()
-        _render_footer()
+        _render_start()
         return
 
     # ── Sidebar: Model Configuration ──────────────────────────────────────
@@ -2409,36 +1983,30 @@ def main() -> None:
         return
 
     with st.sidebar:
-        st.markdown('<div class="sidebar-title">🧠 Model Configuration</div>', unsafe_allow_html=True)
+        st.markdown("##### Settings")
 
         # The active configuration is what the engine runs on. The widgets below only
         # stage changes; nothing is recomputed until Apply copies them across.
         active = _active_configuration(df, numeric_cols, all_cols)
 
         target_col = st.selectbox(
-            "Target Variable", numeric_cols, index=numeric_cols.index(active["target"]),
+            "Target", numeric_cols, index=numeric_cols.index(active["target"]),
         )
         date_options = ["None"] + all_cols
-        date_col = st.selectbox("Date Column", date_options, index=date_options.index(active["date"]))
+        date_col = st.selectbox("Date column", date_options, index=date_options.index(active["date"]))
 
         bench_options = ["None"] + [c for c in numeric_cols if c != target_col]
         benchmark_col = st.selectbox(
-            "Benchmark Price Column", bench_options,
+            "Benchmark price", bench_options,
             index=bench_options.index(active["benchmark"]) if active["benchmark"] in bench_options else 0,
-            help=("Index level used to score signals against forward RETURNS and buy-and-hold. "
-                  "Without it, performance can only be measured as forward change in the target, "
-                  "which does not establish that a signal says anything about the index."),
+            help="The index that signals are scored against. Without one, the track record can only "
+                 "measure moves in the target, which are not returns.",
         )
 
         available = [c for c in numeric_cols if c not in (target_col, benchmark_col)]
-        with st.expander("📊 Predictor Columns", expanded=False):
-            staged_features = st.multiselect(
-                "Predictor Columns", options=available,
-                default=[f for f in active["features"] if f in available],
-                label_visibility="collapsed",
-                help="These columns are used as predictors for walk-forward fair value regression.",
-            )
-            st.caption(f"{len(staged_features)} of {len(available)} selected")
+        staged_features = st.multiselect(
+            "Predictors", options=available, default=[f for f in active["features"] if f in available],
+        )
 
         staged = {"target": target_col, "date": date_col, "benchmark": benchmark_col,
                   "features": tuple(staged_features)}
@@ -2447,11 +2015,11 @@ def main() -> None:
             changed.append("predictors")
 
         if not staged_features:
-            st.warning("⚠️ Select at least one predictor.")
+            st.warning("Select at least one predictor.")
         elif changed:
-            st.caption(f"Pending: {', '.join(changed)}")
+            st.caption(f"Not applied yet: {', '.join(changed)}")
         if st.button(
-            "✅ Apply Configuration" if changed else "No changes",
+            "Apply changes" if changed else "No changes",
             disabled=not (changed and staged_features),
             type="primary" if changed else "secondary",
         ):
@@ -2459,41 +2027,17 @@ def main() -> None:
                 st.session_state[f"active_{name}"] = value
             st.rerun()
 
-        st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-
-        # System Information Box (Collapsed by default)
-        with st.expander("⚙️ System Information", expanded=False):
-            st.markdown(f"""
-            <div style='padding: 0.5rem 0;'>
-                <div style='display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;'>
-                    <div>
-                        <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.25rem;'>Version</div>
-                        <div style='font-size: 0.8rem; color: var(--text-primary); font-weight: 600;'>{VERSION}</div>
-                    </div>
-                </div>
-                <div style='margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-color);'>
-                    <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.5rem;'>Core Components</div>
-                    <div style='display: flex; flex-wrap: wrap; gap: 0.5rem;'>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(255,195,0,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(255,195,0,0.2);'>Walk-Forward</span>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(6,182,212,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(6,182,212,0.2);'>OU Half-Life</span>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(255,195,0,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(255,195,0,0.2);'>Leaky Integrator</span>
-                        <span style='font-size: 0.7rem; color: var(--text-secondary); background: rgba(136,136,136,0.1); padding: 0.25rem 0.5rem; border-radius: 4px; border: 1px solid rgba(136,136,136,0.2);'>DFA Hurst</span>
-                    </div>
-                </div>
-                <div style='margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-color);'>
-                    <div style='font-size: 0.65rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 0.5rem;'>Configuration</div>
-                    <div style='font-size: 0.75rem; color: var(--text-secondary); line-height: 1.6;'>
-                        <div style='margin-bottom: 0.25rem;'><strong style='color: var(--text-muted);'>Lookbacks:</strong> {', '.join(f'{lb}D' for lb in LOOKBACK_WINDOWS)}</div>
-                        <div><strong style='color: var(--text-muted);'>Stationarity Tests:</strong> {'<span style="color: var(--success-green);">● ADF / KPSS active</span>' if _HAS_STATSMODELS else '<span style="color: var(--warning-amber);">⚠ statsmodels missing</span>'}</div>
-                    </div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+        st.divider()
+        st.caption(f"Loaded: {st.session_state['data_label']}")
+        st.button("Reset and reload data", on_click=_reset,
+                  help="Unload the data and fetch a fresh copy on the next run.")
+        st.caption(f"Aarambh v{VERSION}" + ("" if _HAS_STATSMODELS else " · statsmodels missing: ADF and KPSS are off"))
 
     active_target, active_date = active["target"], active["date"]
     active_features, active_benchmark = list(active["features"]), active["benchmark"]
 
-    # ── Data staleness warning ────────────────────────────────────────────
+    # ── Data checks: stale data is urgent, the rest are notes ─────────────
+    notes: list[str] = []
     if active_date != "None" and active_date in df.columns:
         dates = parse_dates(df[active_date])
         dup_mask = dates.notna() & dates.duplicated(keep="first")
@@ -2501,9 +2045,9 @@ def main() -> None:
             dup_labels = df.loc[dup_mask, active_date].astype(str).unique().tolist()
             shown = ", ".join(dup_labels[:5]) + (" …" if len(dup_labels) > 5 else "")
             logger.warning("Duplicate Dates", f"{int(dup_mask.sum())} row(s) dropped: {shown}")
-            st.warning(
-                f"⚠️ {int(dup_mask.sum())} row(s) in **{active_date}** repeat an earlier date "
-                f"({shown}). Only the first row for each date is used; check the source data for a typo."
+            notes.append(
+                f"{int(dup_mask.sum())} row(s) in **{active_date}** repeat an earlier date ({shown}). "
+                f"Only the first row for each date is used; check the source for a typo."
             )
         dates = dates.dropna()
         if len(dates) > 0:
@@ -2513,16 +2057,8 @@ def main() -> None:
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             data_age = (now_utc - latest_date).days
             if data_age > STALENESS_DAYS:
-                st.markdown(f"""
-                <div style="background: rgba(239,68,68,0.1); border: 1px solid {COLOR_RED}; border-radius: 10px;
-                            padding: 0.75rem 1.25rem; margin-bottom: 1rem; display: flex; align-items: center; gap: 12px;">
-                    <span style="font-size: 1.4rem;">⚠️</span>
-                    <div>
-                        <span style="color: {COLOR_RED}; font-weight: 700;">Stale Data</span>
-                        <span style="color: #888; font-size: 0.85rem;"> — Last data point is <b>{latest_date.strftime('%d %b %Y')}</b> ({data_age} days ago). Update your data source.</span>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
+                st.warning(f"**The data is {data_age} days old.** The last row is {latest_date:%d %b %Y}, so this "
+                           f"reading may be out of date.", icon="⚠️")
 
     # ── Clean & Fit Engine ────────────────────────────────────────────────
     has_benchmark = active_benchmark != "None"
@@ -2542,7 +2078,7 @@ def main() -> None:
         st.error(
             f"Analysis stopped: {listed} restates the target rather than explaining it. Fair value "
             f"would equal the target by construction and the gap would be rounding error. "
-            f"Deselect it under Predictor Columns in the sidebar and press Apply.",
+            f"Deselect it under Predictors in the sidebar and press Apply.",
             icon="⛔",
         )
         return
@@ -2555,11 +2091,10 @@ def main() -> None:
             data[active_date].iloc[i].strftime("%d %b %Y") if active_date != "None" else f"row {i}"
             for i in breaks
         )
-        st.info(
-            f"**{active_target}** jumped on {where} while **{active_benchmark}** did not, which points to a "
-            f"change in how it is calculated (NSE moved index PE to consolidated earnings on 31 Mar 2021). "
-            f"Earlier values are rescaled to the current basis so the jump is not read as cheapness.",
-            icon="ℹ️",
+        notes.append(
+            f"**{friendly(active_target)}** jumped on {where} while **{friendly(active_benchmark)}** did not, which "
+            f"points to a change in how it is calculated (NSE moved index PE to consolidated earnings on 31 Mar 2021). "
+            f"Earlier values are rescaled to the current basis so the jump is not read as cheapness."
         )
 
     # ── Run the engine, or attach to a run already in progress ────────────
@@ -2584,94 +2119,24 @@ def main() -> None:
     engine: FairValueEngine = job.future.result()
     performance = engine.get_signal_performance()
     signal = engine.get_current_signal()
-    model_stats = engine.get_model_stats()
-    regime_stats = engine.get_regime_stats()
     ts = engine.ts_data.copy()
+    ts["Date"] = pd.to_datetime(data[active_date].values) if active_date != "None" else np.arange(len(ts))
 
-    if active_date != "None" and active_date in data.columns:
-        ts["Date"] = pd.to_datetime(data[active_date].values)
-    else:
-        ts["Date"] = np.arange(len(ts))
+    _render_header(signal, performance, active_target, active_benchmark, ts["Date"].iloc[-1], len(active_features))
 
-    # ── Primary Signal (Above Tabs, Always Visible) ───────────────────────
-    _render_primary_signal(signal, performance)
+    valuation, track_record, model, rows = st.tabs(["Valuation", "Track record", "Model", "Data"])
+    with valuation:
+        _render_valuation(ts, active_target)
+    with track_record:
+        _render_track_record(ts, performance, active_target, active_benchmark)
+    with model:
+        _render_model(engine, ts, signal, engine.get_model_stats(), active_target)
+    with rows:
+        _render_data(ts, active_target)
 
-    # ── Timeframe Filter (Swing-style button row) ─────────────────────────
-    # Initialize session state for timeframe selection
-    if 'tf_selected' not in st.session_state:
-        st.session_state.tf_selected = '1Y'
-    
-    TIMEFRAMES = {
-        '1M': 21,
-        '6M': 126,
-        '1Y': 252,
-        '2Y': 504,
-        'ALL': None
-    }
-
-    # Custom CSS for full-width timeframe buttons
-    st.markdown("""
-    <style>
-        div[data-testid="stHorizontalBlock"] button[kind="secondary"],
-        div[data-testid="stHorizontalBlock"] button[kind="primary"] {
-            width: 100% !important;
-        }
-    </style>
-    """, unsafe_allow_html=True)
-
-    # Create button row with equal-width columns
-    tf_cols = st.columns(len(TIMEFRAMES))
-
-    for i, tf in enumerate(TIMEFRAMES.keys()):
-        with tf_cols[i]:
-            # Determine button type based on selection
-            btn_type = "primary" if st.session_state.tf_selected == tf else "secondary"
-
-            # Create button
-            if st.button(tf, key=f"tf_{tf}", type=btn_type):
-                st.session_state.tf_selected = tf
-                st.rerun()
-    
-    # Get selected timeframe
-    selected_tf = st.session_state.tf_selected
-
-    ts_filtered = ts.copy()
-    if selected_tf != "ALL":
-        if active_date != "None" and pd.api.types.is_datetime64_any_dtype(ts["Date"]):
-            max_date = ts["Date"].max()
-            offsets = {
-                "1M": pd.DateOffset(months=1), "6M": pd.DateOffset(months=6),
-                "1Y": pd.DateOffset(years=1), "2Y": pd.DateOffset(years=2),
-            }
-            cutoff = max_date - offsets.get(selected_tf, pd.DateOffset(years=1))
-            ts_filtered = ts[ts["Date"] >= cutoff]
-        else:
-            n_days = TIMEFRAME_TRADING_DAYS.get(selected_tf, 252)
-            ts_filtered = ts.iloc[max(0, len(ts) - n_days) :]
-
-    x_axis = ts_filtered["Date"]
-    x_title = "Date" if active_date != "None" else "Index"
-
-    # ── Tabs ──────────────────────────────────────────────────────────────
-    tab_dashboard, tab_breadth, tab_ml, tab_data = st.tabs([
-        "**📊 Dashboard**",
-        "**🗺️ Breadth Topology**",
-        "**🧠 ML Diagnostics**",
-        "**📋 Data Table**",
-    ])
-
-    with tab_dashboard:
-        _render_tab_dashboard_content(engine, ts_filtered, x_axis, x_title, signal, model_stats, regime_stats, ts, active_target, performance)
-
-    with tab_breadth:
-        _render_tab_breadth(ts_filtered, x_axis, x_title)
-
-    with tab_ml:
-        _render_tab_ml_diagnostics(engine, ts, signal, performance)
-
-    with tab_data:
-        _render_tab_data(ts_filtered, ts, active_target)
-
+    if notes:
+        with st.expander(f"Data notes ({len(notes)})"):
+            st.markdown("\n".join(f"- {note}" for note in notes))
     _render_footer()
 
 

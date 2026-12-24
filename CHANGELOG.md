@@ -13,6 +13,41 @@ _Nothing yet._
 
 ---
 
+## [3.6.0] - 2026-12-24 — Screens Redesigned
+
+What is shown, in what order and in what words. Calculations are unchanged.
+
+### Changed
+
+- **The top of the page answers the question.** Signal, actual, fair value, gap, conviction
+  on its scale, and whether past signals have been reliable. Fair value used to be at the
+  bottom of the first tab, and the evidence at the bottom of the third.
+- **Tabs are Valuation, Track record, Model and Data**, replacing Dashboard, Breadth
+  Topology, ML Diagnostics and Data Table.
+- **One valuation chart on one time axis** replaces six separate charts: actual and fair
+  value, the gap, each lookback's reading, and conviction.
+- **The track record is a chart** of each signal's advantage against the range luck alone
+  would produce, with exact figures below it.
+- **Blue means cheap and red means expensive, everywhere.** Green and red were hard to tell
+  apart with common colour blindness, and also marked model statistics as good or bad.
+  Those are now a plain table saying what each figure means.
+- Data loads from the start screen instead of a collapsed sidebar.
+- Predictors have readable names, and the 5Y period is new. Layout fits a phone.
+- Notes about data corrections moved to the bottom. Stale data still warns at the top.
+
+### Added
+
+- **Past episodes:** every past BUY and SELL run and what the index did next.
+- `luck_limit` in the track record, `signal_episodes()`, and tests for both.
+
+### Removed
+
+- Raw conviction, breadth, crossover-count and average z-score charts, which repeated the
+  same information. Their columns remain in the CSV.
+- The stability band, regime time split and feature-impact history.
+
+---
+
 ## [3.5.0] - 2026-12-24 — Second Audit
 
 A full second pass over the code, the statistics and the claims, including those
