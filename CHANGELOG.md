@@ -13,6 +13,13 @@ _Nothing yet._
 
 ---
 
+## [4.1.1] - 2026-12-25 — Where you left it
+### Changed
+- **A refresh keeps the chart window**, as it already kept the appearance. It used to come back at the
+  default.
+
+---
+
 ## [4.1.0] - 2026-12-25 — The December Look
 ### Changed
 - **Turning an iPad leaves no blank.** A row of figures that did not fit left the page empty beside it. It now

@@ -101,7 +101,7 @@ from ui.components import (
 )
 from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
 from ui.tabs.tab_landing import render_landing_page
-from ui.theme import inject_css, kept_appearance, progress_bar
+from ui.theme import inject_css, keep_view, kept_appearance, progress_bar
 from ui.verdict import record_word
 
 PAGE_ICON = (  # Tattva's exact tab icon (its cobalt ring-and-line mark), the same bytes as every member's, so the
@@ -496,6 +496,7 @@ def main() -> None:
     # Resolve the appearance BEFORE anything is styled, so chrome and charts agree on one value.
     st.session_state["theme"] = "light" if theme_choice() == "Paper" else "dark"
     inject_css(theme=st.session_state["theme"])
+    keep_view("aarambh_window", "tf_selected", [t for t in TIMEFRAMES if t != "1W"], DEFAULT_TIMEFRAME)
     # The family console: third-party output routed into the run, and the masthead once per process.
     capture_library_output()
     console.banner(PRODUCT_NAME.upper(), VERSION, "Fair Value · Gap · Conviction · Track Record",
