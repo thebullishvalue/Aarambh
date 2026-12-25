@@ -101,7 +101,7 @@ from ui.components import (
 )
 from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
 from ui.tabs.tab_landing import render_landing_page
-from ui.theme import inject_css, keep_view, kept_appearance, progress_bar
+from ui.theme import inject_css, keep_columns, keep_view, kept_appearance, kept_columns, progress_bar
 from ui.verdict import record_word
 
 PAGE_ICON = (  # Tattva's exact tab icon (its cobalt ring-and-line mark), the same bytes as every member's, so the
@@ -383,6 +383,17 @@ def default_config(df: pd.DataFrame) -> Config:
     )
 
 
+def kept_config(df: pd.DataFrame) -> Config | None:
+    """The model this browser last ran, when this sheet still has every column of it as numbers."""
+    kept = kept_columns("aarambh_model", df.columns)
+    if not kept or len(kept) < 4 or None in (kept[0], *kept[3:]):
+        return None
+    target, date, benchmark, *features = kept
+    numeric = set(df.select_dtypes(include=[np.number]).columns)
+    used = [target, *features, *([benchmark] if benchmark is not None else [])]
+    return Config(target, date, benchmark, tuple(features)) if set(used) <= numeric and len(set(used)) == len(used) else None
+
+
 def _store(df: pd.DataFrame, label: str, url: str = "") -> None:
     st.session_state.update(data=df, data_label=f"{label} · {len(df):,} rows", data_url=url,
                             data_id=st.session_state.get("data_id", 0) + 1)
@@ -392,6 +403,7 @@ def _start_over() -> None:
     """Runs before the rerun, so nothing from the old analysis is drawn again."""
     for key in _RUN_KEYS:
         st.session_state.pop(key, None)
+    keep_columns("aarambh_model", [])
 
 
 def _fetch(url: str, slot) -> pd.DataFrame:
@@ -428,7 +440,7 @@ def _rail_cold(slot) -> str | None:
             df, label = read_upload(upload), "File"
         else:
             df, label = _fetch(url, slot), "Google Sheet"
-        config = default_config(df)
+        config = kept_config(df) or default_config(df)
     except Exception as exc:                                  # noqa: BLE001 — any malformed source ends up here
         slot.empty()
         return str(exc)
@@ -496,6 +508,8 @@ def main() -> None:
     # Resolve the appearance BEFORE anything is styled, so chrome and charts agree on one value.
     st.session_state["theme"] = "light" if theme_choice() == "Paper" else "dark"
     inject_css(theme=st.session_state["theme"])
+    _p = st.session_state.get("run_params")
+    keep_columns("aarambh_model", (_p.target, _p.date, _p.benchmark, *_p.features) if _p else None)
     keep_view("aarambh_window", "tf_selected", [t for t in TIMEFRAMES if t != "1W"], DEFAULT_TIMEFRAME)
     # The family console: third-party output routed into the run, and the masthead once per process.
     capture_library_output()

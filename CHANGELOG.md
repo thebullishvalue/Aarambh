@@ -13,6 +13,14 @@ _Nothing yet._
 
 ---
 
+## [4.1.2] - 2026-12-26 — The model you left it on
+### Changed
+- **A refresh keeps the model last run: target, benchmark, date column and predictors.** It used to come back
+  at the default. Unlike a date it stays until you change it. It is used if the sheet still has every column
+  of it. Start over returns to the default model.
+
+---
+
 ## [4.1.1] - 2026-12-25 — Where you left it
 ### Changed
 - **A refresh keeps the chart window**, as it already kept the appearance. It used to come back at the

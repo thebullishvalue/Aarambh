@@ -815,6 +815,32 @@ def keep_day(name: str, key: str, today: _date, first: _date, default: "_date | 
         keep_choice(name, f"{ss[key]:%Y%m%d}-{ss[seen][1]:%Y%m%d}")
 
 
+def keep_columns(name: str, chosen) -> None:
+    """Carry a choice of sheet columns over a refresh, as short codes and never by name.
+
+    Call at the top of every run. ``chosen`` is ``None`` while the session has made no choice,
+    which leaves what is kept alone; an empty list forgets it.
+    """
+    import hashlib
+
+    ss, seen = st.session_state, f"_kept_{name}"
+    if chosen is not None:
+        ss[seen] = "-".join("0" if c is None else hashlib.md5(str(c).encode()).hexdigest()[:8] for c in chosen)
+    elif seen not in ss:
+        ss[seen] = kept_choice(name)
+    keep_choice(name, ss[seen])
+
+
+def kept_columns(name: str, columns) -> "list | None":
+    """The columns kept under ``name`` (``None`` where none was chosen), or ``None`` if this sheet lacks one."""
+    import hashlib
+
+    codes = str(st.session_state.get(f"_kept_{name}") or "")
+    known = {"0": None, **{hashlib.md5(str(c).encode()).hexdigest()[:8]: c for c in columns}}
+    found = codes.split("-") if codes else []
+    return [known[c] for c in found] if found and all(c in known for c in found) else None
+
+
 def _page_guards(theme: str) -> None:
     """What every page carries: the sidebar pop-up guard, the turn guard and the kept appearance."""
     from streamlit.components.v1 import html as _html
