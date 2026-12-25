@@ -101,7 +101,7 @@ from ui.components import (
 )
 from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
 from ui.tabs.tab_landing import render_landing_page
-from ui.theme import inject_css, progress_bar
+from ui.theme import inject_css, kept_appearance, progress_bar
 from ui.verdict import record_word
 
 PAGE_ICON = (  # Tattva's exact tab icon (its cobalt ring-and-line mark), the same bytes as every member's, so the
@@ -299,7 +299,7 @@ _THEME_CHOICE = "appearance_choice"
 
 def theme_choice() -> str:
     choice = st.session_state.get(_THEME_CHOICE)
-    return choice if choice in APPEARANCES else APPEARANCES[0]
+    return choice if choice in APPEARANCES else kept_appearance(APPEARANCES)
 
 
 def _render_appearance_control() -> None:

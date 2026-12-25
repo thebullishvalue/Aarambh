@@ -53,14 +53,18 @@ def render(a, view: pd.DataFrame, tf: str, label: str) -> None:
     render_section_header(
         "Daily Fair Value",
         "Every session in the window, newest first. Cheap and Expensive are the shares of lookbacks finding the gap "
-        "unusual. The download has every computed column.",
+        "unusual.",
         icon="layers",
     )
     name = friendly(a.config.target)
     table = daily_table(view, name)
-    render_table_panel(table, key="data-daily", window=True, index_label="Date" if a.dated else "Row",
-                       context=f"{name} · {tf} · {len(table):,} sessions · newest first", max_height=560)
     safe = re.sub(r"[^A-Za-z0-9]+", "_", a.config.target).strip("_")
     span = f"{view.index[0]:%Y%m%d}_{view.index[-1]:%Y%m%d}" if a.dated else f"{len(view)}_rows"
-    st.download_button("Download CSV", view.to_csv(index_label="Date" if a.dated else "Row").encode("utf-8"),
-                       f"{safe}_fair_value_{span}.csv", "text/csv", type="secondary")
+
+    def _download() -> None:
+        st.download_button("Download CSV", view.to_csv(index_label="Date" if a.dated else "Row").encode("utf-8"),
+                           f"{safe}_fair_value_{span}.csv", "text/csv", type="secondary")
+
+    render_table_panel(table, key="data-daily", window=True, index_label="Date" if a.dated else "Row",
+                       context=f"{name} · {tf} · {len(table):,} sessions · newest first", max_height=560,
+                       footer="The download has every computed column.", actions=_download)
