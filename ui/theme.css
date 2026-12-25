@@ -1672,6 +1672,20 @@
 [data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="tag"] span {
     max-width: none !important; white-space: normal !important; overflow: visible !important; line-height: 1.35 !important;
 }
+/* On a phone or tablet the select's own clear and open buttons took 56px of a 140px box, leaving chips 74px
+   wide: "Advance/decline" ran out of its chip, cut at "Advance/de", and pushed the × out of reach. The chips
+   take the box's full width, the two buttons sit on the line below, a word still longer than a chip breaks,
+   and the × keeps its place. */
+[data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="select"] > div { flex-wrap: wrap !important; }
+/* The box stops at Streamlit's 168px; the chips scroll inside it so the two buttons stay in view below them. */
+[data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div:first-child {
+    flex: 1 1 100% !important; min-width: 0 !important; max-height: 132px !important; overflow-y: auto !important;
+}
+[data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div:last-child { margin-left: auto !important; }
+[data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="tag"] > span:first-child {
+    min-width: 0; overflow-wrap: anywhere;
+}
+[data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="tag"] > span:last-child { flex: 0 0 auto; }
 
 /* ── Icon reconciliation ─────────────────────────────────────────────────
    The app draws its own icons as inline stroke SVGs at 1.6px (see

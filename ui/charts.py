@@ -180,5 +180,7 @@ def gap_projection(recent: pd.Series, projection: pd.DataFrame) -> go.Figure:
                              **_hover(projection["Gap"], "+.2f")))
     fig.add_hline(y=0, line_color=grid_rgba(0.11), line_width=1)
     fig.update_layout(**chart_layout(height=340, show_legend=True))
+    # A band filled to the next trace turns Plotly's legend around ("Expected gap · Gap"); it reads in time order.
+    fig.update_layout(legend_traceorder="normal")
     style_axes(fig, y_title="Gap")
     return fig

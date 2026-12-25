@@ -13,6 +13,20 @@ _Nothing yet._
 
 ---
 
+## [4.0.1] - 2026-12-25 — Predictors on a Phone
+
+### Fixed
+
+- **Predictor chips on a phone or tablet.** The list's own clear and open buttons took 56px of
+  the rail's 140px box, leaving each chip 74px wide: "Advance/decline ratio" was cut at
+  "Advance/de" and its × pushed out of reach. The chips now take the box's full width, scroll
+  inside it, and keep their ×; the two buttons sit below them, and a name wraps after a slash
+  rather than inside a word.
+- **The gap projection's legend reads in time order**, "Gap · Expected gap". The filled band had
+  turned Plotly's legend around.
+
+---
+
 ## [4.0.0] - 2026-12-24 — The Family Interface
 
 Aarambh now uses the same interface as Nishkarsh, Vyapti and the rest of the Pragyam family,

@@ -453,8 +453,9 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
     dates = [none] + list(df.columns)
     date = st.selectbox("Date column", dates, index=dates.index(active.date) if active.date in dates else 0)
     available = [c for c in numeric if c not in (target, benchmark)]
+    # A zero-width space after a slash lets "Advance/decline" wrap there in a narrow chip, not mid-word.
     features = st.multiselect("Predictors", available, default=[c for c in active.features if c in available],
-                              format_func=friendly)
+                              format_func=lambda c: friendly(c).replace("/", "/\u200b"))
     wanted = Config(target=target, benchmark=None if benchmark == none else benchmark,
                     date=None if date == none else date, features=tuple(features))
     changed = [n for n in ("target", "benchmark", "date") if getattr(wanted, n) != getattr(active, n)]
