@@ -319,8 +319,8 @@ def _render_footer() -> None:
     now = datetime.now(IST)
     st.markdown(
         f'<div class="app-footer"><div class="content">'
-        f'© {now.year} <strong>{PRODUCT_NAME}</strong> &nbsp;·&nbsp; {COMPANY}'
-        f' &nbsp;·&nbsp; {VERSION} &nbsp;·&nbsp; {now.strftime("%Y-%m-%d %H:%M:%S IST")}'
+        f'© {now.year} <strong>{PRODUCT_NAME}</strong>&nbsp;&nbsp;·&nbsp; {COMPANY}'
+        f'&nbsp;&nbsp;·&nbsp; {VERSION}&nbsp;&nbsp;·&nbsp; {now.strftime("%Y-%m-%d %H:%M:%S IST")}'
         f'</div></div>',
         unsafe_allow_html=True,
     )

@@ -140,7 +140,7 @@ def chance_chart(performance: dict) -> go.Figure:
             customdata=[[fmt.signed(r["excess"]), r["episodes"]] for r in rows],
             hovertemplate="%{y}<br>%{customdata[0]} pts · %{customdata[1]} episodes<extra></extra>",
         ))
-    fig.update_layout(**chart_layout(height=420, show_legend=True))
+    fig.update_layout(**chart_layout(height=130 + 42 * len(order), show_legend=True))   # room for each figure above its own bar
     fig.update_layout(hovermode="closest")
     style_axes(fig, x_title="Points vs average", y_range=[len(order) - 0.4, -0.7])
     fig.add_vline(x=0, line_color=grid_rgba(0.25), line_width=1)

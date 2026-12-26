@@ -13,6 +13,22 @@ _Nothing yet._
 
 ---
 
+## [4.2.1] - 2026-12-27 — A second look
+### Changed
+- On the chance chart every figure has room above its own bar.
+- **The family skill** has what this pass taught.
+
+### Fixed
+- **On a phone the rail closes when you press Run.** It stayed open over the page, so the result was hidden behind it.
+- The file box has a name for screen readers.
+- **A figure is never cut in two.** On a 1280px laptop a long rupee amount dropped its last digit to a second line, and on
+  a phone its sign stood alone above it. The row now takes the size at which its longest figure fits.
+- A line never starts with a dot, and a plus or minus stays with its rupees.
+- Greek letters keep their case in headings: σ had become Σ, which means a sum.
+- A table one or two rows longer than its panel is shown whole, and an empty cell reads "—".
+
+---
+
 ## [4.2.0] - 2026-12-27 — Clear Sight
 ### Changed
 - **Easier to read, in both appearances.** Text stands at 7:1 or more against what it sits on (it was 4.5:1).
