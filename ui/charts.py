@@ -96,9 +96,9 @@ def lookback_heatmap(frame: pd.DataFrame, weekly: bool) -> go.Figure:
              [pos(Z_THRESHOLD) + 0.001, chart_rgba("rose", 0.35)], [1, chart_color("rose")]]
     fig = go.Figure(go.Heatmap(
         z=frame.T.to_numpy(), x=frame.index, y=list(frame.columns), zmin=-edge, zmax=edge, colorscale=scale,
-        colorbar=dict(title=dict(text="Z", font=dict(size=10)), tickvals=[-Z_EXTREME, -Z_THRESHOLD, 0, Z_THRESHOLD, Z_EXTREME],
+        colorbar=dict(title=dict(text="Z", font=dict(size=12)), tickvals=[-Z_EXTREME, -Z_THRESHOLD, 0, Z_THRESHOLD, Z_EXTREME],
                       ticktext=["−2", "−1", "0", "+1", "+2"],
-                      tickfont=dict(size=9, family="JetBrains Mono, monospace"), thickness=10),
+                      tickfont=dict(size=12, family="JetBrains Mono, monospace"), thickness=10),
         text=[[f"{fmt.signed(v)}σ · {lookback_state(v).lower()}" if pd.notna(v) else "" for v in row]
               for row in frame.T.to_numpy()],
         hovertemplate=("<b>%{y}</b><br>" + ("Week to %{x|%d %b %Y}" if weekly else "Row %{x}")
@@ -108,7 +108,7 @@ def lookback_heatmap(frame: pd.DataFrame, weekly: bool) -> go.Figure:
     fig.update_layout(**chart_layout(height=320, show_legend=False))
     fig.update_layout(hovermode="closest")
     style_axes(fig)
-    fig.update_yaxes(showgrid=False, zeroline=False, tickfont=dict(size=9), showspikes=False, autorange="reversed")
+    fig.update_yaxes(showgrid=False, zeroline=False, tickfont=dict(size=12), showspikes=False, autorange="reversed")
     fig.update_xaxes(showgrid=False, showspikes=False)
     return fig
 
@@ -136,13 +136,13 @@ def chance_chart(performance: dict) -> go.Figure:
             y=[f"{label} · {h}d" for h in FORWARD_HORIZONS], x=[r["excess"] if r["count"] else None for r in rows],
             mode="markers+text", name=label, marker=dict(size=10, color=chart_color(tone)),
             text=[fmt.signed(r["excess"]) if r["count"] else "" for r in rows], textposition="top center",
-            textfont=dict(size=10, family="JetBrains Mono, monospace"), cliponaxis=False,
+            textfont=dict(size=12, family="JetBrains Mono, monospace"), cliponaxis=False,
             customdata=[[fmt.signed(r["excess"]), r["episodes"]] for r in rows],
             hovertemplate="%{y}<br>%{customdata[0]} pts · %{customdata[1]} episodes<extra></extra>",
         ))
     fig.update_layout(**chart_layout(height=420, show_legend=True))
     fig.update_layout(hovermode="closest")
-    style_axes(fig, x_title="Percentage points against the average", y_range=[len(order) - 0.4, -0.7])
+    style_axes(fig, x_title="Points vs average", y_range=[len(order) - 0.4, -0.7])
     fig.add_vline(x=0, line_color=grid_rgba(0.25), line_width=1)
     fig.update_xaxes(range=[-reach * 1.15, reach * 1.15], showspikes=False)
     fig.update_yaxes(showgrid=False, categoryorder="array", categoryarray=order, showspikes=False)
@@ -155,12 +155,12 @@ def driver_bars(impacts: dict[str, float]) -> go.Figure:
     fig = go.Figure(go.Bar(
         x=values, y=names, orientation="h", width=0.6, name="Weight", marker=dict(color=chart_rgba("violet", 0.75)),
         text=[f"{v:.0f}%" for v in values], textposition="outside", cliponaxis=False,
-        textfont=dict(size=10, family="JetBrains Mono, monospace"),
+        textfont=dict(size=12, family="JetBrains Mono, monospace"),
         customdata=[[f"{v:.1f}%"] for v in values], hovertemplate="%{y}: %{customdata[0]}<extra></extra>",
     ))
     fig.update_layout(**chart_layout(height=max(260, 26 * len(names) + 80), show_legend=False))
     fig.update_layout(hovermode="closest")
-    style_axes(fig, x_title="Share of model weight (%)")
+    style_axes(fig, x_title="Weight (%)")
     fig.update_xaxes(range=[0, max(values) * 1.12], showspikes=False)
     fig.update_yaxes(showgrid=False, autorange="reversed", showspikes=False)
     return fig
