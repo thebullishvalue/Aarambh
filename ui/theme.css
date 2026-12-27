@@ -1644,18 +1644,20 @@
     font-family: var(--mono) !important; font-size: var(--fs-3xs) !important; font-weight: 700 !important;
     text-transform: uppercase; letter-spacing: 0.14em !important;
     color: var(--ink-quaternary) !important;
-    padding: var(--s4) var(--s3) var(--s1) !important;
+    padding: var(--s4) 0 var(--s1) !important;      /* in line with the other titles in the rail */
 }
-[data-testid="stSidebarNavLinkContainer"] { margin: 1px var(--s2); }
+/* The page list, from Samhita: a row is as wide as the fields under it (it stood 8px in from both sides), and the open page is
+   told by its ground, a blue icon and name, and a heavier weight. No bar at its edge, as on the message boxes. */
+[data-testid="stSidebarNavLinkContainer"] { margin: 1px 0; }
 [data-testid="stSidebarNavLink"] {
     display: flex; align-items: center; gap: var(--s3);
     padding: var(--s2) var(--s3) !important;
     border-radius: var(--r-md);
-    border-left: 2px solid transparent;
+    min-height: 34px; box-sizing: border-box;
     font-family: var(--sans) !important; font-size: var(--fs-sm) !important; font-weight: 500 !important;
-    color: var(--ink-tertiary) !important;
+    color: var(--ink-secondary) !important;
     text-decoration: none !important;
-    transition: background var(--fast) var(--ease), color var(--fast) var(--ease), border-color var(--fast) var(--ease);
+    transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 [data-testid="stSidebarNavLink"]:hover {
     background: var(--surface-2);
@@ -1663,10 +1665,10 @@
 }
 [data-testid="stSidebarNavLink"][aria-current="page"] {
     background: var(--accent-fill);
-    border-left-color: var(--accent);
-    color: var(--ink) !important;
-    font-weight: 650 !important;
+    color: color-mix(in srgb, var(--accent) 86%, var(--ink)) !important;
+    font-weight: 600 !important;
 }
+[data-testid="stSidebarNavLink"][aria-current="page"] span:not([data-testid="stIconMaterial"]), [data-testid="stSidebarNavLink"][aria-current="page"] p { color: inherit !important; }
 [data-testid="stSidebarNavLink"] svg { width: 15px; height: 15px; opacity: 0.85; }
 [data-testid="stSidebarNavLink"][aria-current="page"] svg { opacity: 1; color: var(--accent); }
 
@@ -1725,6 +1727,9 @@
 }
 [data-testid="stSidebar"] [data-testid="stMultiSelect"] [data-baseweb="tag"] > span:last-child { flex: 0 0 auto; }
 
+/* The line under the list was drawn from the dark theme: on Paper it could not be seen. */
+[data-testid="stSidebarNavSeparator"] { border-color: var(--line) !important; }
+
 /* ── Icon reconciliation ─────────────────────────────────────────────────
    The app draws its own icons as inline stroke SVGs at 1.6px (see
    components.ICON_STROKE), but st.Page accepts ONLY a Material Symbols name
@@ -1746,7 +1751,7 @@
     transition: color var(--motion-fast) var(--ease-standard);
 }
 [data-testid="stSidebarNavLink"][aria-current="page"] [data-testid="stIconMaterial"] {
-    color: var(--accent);
+    color: var(--accent) !important;
 }
 /* Material glyphs anywhere else in the app (widget affordances: the select
    caret, the expander chevron) get the same treatment, so no control ships a
