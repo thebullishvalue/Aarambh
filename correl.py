@@ -99,6 +99,7 @@ from ui.components import (
     render_ticker,
     render_top_bar,
 )
+from ui.market_days import last_closed_day, sessions_between
 from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
 from ui.tabs.tab_landing import render_landing_page
 from ui.theme import inject_css, one_stays, keep_columns, keep_view, kept_appearance, kept_columns, progress_bar
@@ -570,7 +571,7 @@ def main() -> None:
 
     last_two = a.ts["Actual"].tail(2).to_numpy()
     change = float((last_two[1] / last_two[0] - 1) * 100) if last_two[0] else None
-    status_label, status_tone = fmt.age_label((today - a.asof.date()).days) if a.dated else ("UNDATED", "warn")
+    status_label, status_tone = fmt.age_label(sessions_between(a.asof, last_closed_day())) if a.dated else ("UNDATED", "warn")
 
     def _shell(*, windowed: bool = False) -> None:
         """Tape (the world) → command bar (this read) → notice rail (its caveats). Identical on every page."""

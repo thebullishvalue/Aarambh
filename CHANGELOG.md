@@ -13,6 +13,18 @@ _Nothing yet._
 
 ---
 
+## [4.4.1] - 2026-12-27
+### Fixed
+- **The age of the data is counted in NSE sessions.** Thursday's close read "T-3" on a Sunday after a holiday, with nothing newer to be had.
+- On a phone the year stands under its month on a weekly chart. Beside it, the dates were tilted.
+- **Wide tables**: a text column that starts past the edge of the frame runs on one line. Wrapped, it made every row tall for words nobody
+  could see yet.
+- **A date or a figure is not split at the end of a line.** "to 29 / Dec" and "₹2.72 / L" were. Now the whole of it moves down.
+- A list in the cards of the start screen breaks after its dot. A line could begin with one.
+- The upload box is as tall as its words, which had run out of it.
+
+---
+
 ## [4.4.0] - 2026-12-27
 ### Changed
 - **The page list, after Samhita's.** A page's row is as wide as the fields and buttons under it; it stood 8px in from both sides.

@@ -137,12 +137,15 @@ def tone_of(v, invert: bool = False) -> str:
     return up if n > 0 else dn
 
 
-def age_label(days_old: int) -> tuple[str, str]:
-    """Data freshness → (label, tone). Stale data is labelled, never hidden."""
-    if days_old <= 1:
+def age_label(sessions_behind: int) -> tuple[str, str]:
+    """Data freshness → (label, tone). Stale data is labelled, never hidden.
+
+    Counted in NSE sessions that are over since the data's date (``ui.market_days``): in calendar days,
+    Thursday's close read "T-3" on a Sunday after a holiday, with nothing newer to be had."""
+    if sessions_behind <= 0:
         return "CURRENT", "pos"
-    if days_old <= 4:
-        return f"T-{days_old}", "info"
-    if days_old <= 14:
-        return f"STALE {days_old}D", "warn"
-    return f"STALE {days_old}D", "neg"
+    if sessions_behind <= 3:
+        return f"T-{sessions_behind}", "info"
+    if sessions_behind <= 10:
+        return f"STALE {sessions_behind}D", "warn"
+    return f"STALE {sessions_behind}D", "neg"

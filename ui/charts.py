@@ -110,6 +110,8 @@ def lookback_heatmap(frame: pd.DataFrame, weekly: bool) -> go.Figure:
     style_axes(fig)
     fig.update_yaxes(showgrid=False, zeroline=False, tickfont=dict(size=12), showspikes=False, autorange="reversed")
     fig.update_xaxes(showgrid=False, showspikes=False)
+    if weekly:      # the year under its month: beside it, a phone tilted them
+        fig.update_xaxes(tickformatstops=[dict(dtickrange=["M1", "M12"], value="%b\n%Y")])
     return fig
 
 
@@ -126,7 +128,7 @@ def chance_chart(performance: dict) -> go.Figure:
             bars.append(order[-1])
             limits.append(limit)
             reach = max(reach, limit, abs(row["excess"]))
-    fig.add_trace(go.Bar(y=bars, x=[2 * v for v in limits], base=[-v for v in limits], orientation="h", width=0.5,
+    fig.add_trace(go.Bar(y=bars, x=[2 * v for v in limits], base=[-v for v in limits], orientation="h", width=0.3,
                          name="Reach of chance", marker=dict(color=chart_rgba("slate", 0.28)),
                          customdata=[[f"{v:.2f}"] for v in limits],
                          hovertemplate="%{y}<br>chance reaches ±%{customdata[0]} pts<extra></extra>"))
