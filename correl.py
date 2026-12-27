@@ -15,95 +15,48 @@ from __future__ import annotations
 
 import datetime as dt
 import html
-import importlib
 import os
-import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-# ── Code updated under a running server ───────────────────────────────────────
-# Streamlit re-reads this script on every run but keeps the modules it has already imported, so
-# code pulled under a running server could run a new shell on the old engine. Before importing
-# them, the project's modules are dropped whenever their files on disk changed since they were
-# loaded, so an update applies whole on the next run. The family console (logger_config) is not
-# dropped: importing it again would hook the terminal a second time.
-_ROOT = Path(__file__).resolve().parent
-_PROJECT_PACKAGES = ("aarambh", "ui", "config")
+import boot
 
-
-def code_stamp(root: Path = _ROOT) -> float:
-    """The newest modification time among the project's own code (engine, UI layer, config)."""
-    files = [*(root / "aarambh").rglob("*.py"), *(root / "ui").rglob("*.py"), root / "config.py"]
-    return max((f.stat().st_mtime for f in files if f.exists()), default=0.0)
-
-
-def drop_stale_modules(stamp: float, modules=sys.modules) -> list[str]:
-    """Forget the project's modules if they were loaded from older files than ``stamp``; returns their names."""
-    loaded = modules.get("aarambh")
-    if loaded is None or getattr(loaded, "_code_stamp", None) == stamp:
-        return []
-    stale = [n for n in modules if n.split(".")[0] in _PROJECT_PACKAGES]
-    for name in stale:
-        del modules[name]
-    return stale
-
-
-#: Process-wide, so kept on ``sys``: this script is re-run on every rerun and would make a new lock each time.
-_CODE_LOCK = sys.__dict__.setdefault("_aarambh_code_lock", threading.Lock())
-
-
-def import_project(stamp: float, modules=sys.modules, importer=None, lock=None):
-    """The stale-module check, the package's import and its stamp, as ONE step under a process-wide lock.
-
-    Two sessions opening at once (a restart, a deploy) raced when these were apart: the second saw the
-    package half-imported by the first, without its stamp yet, took it for stale code and dropped it
-    mid-import (AttributeError: 'NoneType' object has no attribute '__dict__', inside a dataclass). Under
-    the lock the second waits, then finds the stamp current and drops nothing.
-    """
-    with (lock or _CODE_LOCK):
-        drop_stale_modules(stamp, modules)
-        pkg = importer() if importer else importlib.import_module("aarambh")
-        pkg._code_stamp = stamp
-        return pkg
-
-
-_STAMP = code_stamp()
-import_project(_STAMP)
-from aarambh.analysis import Analysis, Config, InputError, build_analysis, prepare, run_engine
-from aarambh.data import clean_data, coerce_numeric_text, load_google_sheet
-from aarambh.engine import DEFAULT_BENCHMARK, DEFAULT_PREDICTORS
-from aarambh.jobs import JobRegistry, analysis_key
-from config import (
-    COMPANY,
-    DEFAULT_TIMEFRAME,
-    PRODUCT_NAME,
-    STALE_DATA_DAYS,
-    TAPE,
-    TIMEFRAMES,
-    VERSION,
-    friendly,
-)
-from logger_config import capture_library_output, console
-from ui import format as fmt
-from ui.components import (
-    render_control_hint,
-    render_empty_state,
-    render_nav_brand,
-    render_notice_rail,
-    render_ticker,
-    render_top_bar,
-)
-from ui.market_days import last_closed_day, sessions_between
-from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
-from ui.tabs.tab_landing import render_landing_page
-from ui.theme import inject_css, one_stays, keep_columns, keep_view, kept_appearance, kept_columns, progress_bar
-from ui.verdict import record_word
+for attempt in boot.attempts():
+    with attempt:
+        from aarambh.analysis import Analysis, Config, InputError, build_analysis, prepare, run_engine
+        from aarambh.data import clean_data, coerce_numeric_text, load_google_sheet
+        from aarambh.engine import DEFAULT_BENCHMARK, DEFAULT_PREDICTORS
+        from aarambh.jobs import JobRegistry, analysis_key
+        from config import (
+            COMPANY,
+            DEFAULT_TIMEFRAME,
+            PRODUCT_NAME,
+            STALE_DATA_DAYS,
+            TAPE,
+            TIMEFRAMES,
+            VERSION,
+            friendly,
+        )
+        from logger_config import capture_library_output, console
+        from ui import format as fmt
+        from ui.components import (
+            render_control_hint,
+            render_empty_state,
+            render_nav_brand,
+            render_notice_rail,
+            render_ticker,
+            render_top_bar,
+        )
+        from ui.market_days import last_closed_day, sessions_between
+        from ui import usage
+        from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
+        from ui.tabs.tab_landing import render_landing_page
+        from ui.theme import inject_css, one_stays, keep_columns, keep_view, kept_appearance, kept_columns, progress_bar
+        from ui.verdict import record_word
 
 PAGE_ICON = (  # Tattva's exact tab icon (its cobalt ring-and-line mark), the same bytes as every member's, so the
                # family's tabs match
@@ -224,12 +177,13 @@ def _run(df: pd.DataFrame, config: Config, slot) -> Analysis:
     """The analysis for ``config``, from this session's store when it has one. Otherwise the engine
     runs in a background job that every session asking for the same thing shares, so a click, a
     refresh or a second visitor attaches to the run in progress instead of starting another."""
-    key = (_STAMP, st.session_state["data_id"], config)
+    key = (boot.updates(), st.session_state["data_id"], config)
     cache = st.session_state.setdefault("results_cache", {})
     if key in cache:
         cache[key] = cache.pop(key)
         return cache[key]
 
+    since = time.perf_counter()
     prepared = prepare(df, config)
     job = get_job_registry().submit(
         analysis_key(list(config.features), prepared.X, prepared.y, prepared.benchmark), _engine_job(prepared))
@@ -238,6 +192,7 @@ def _run(df: pd.DataFrame, config: Config, slot) -> Analysis:
         time.sleep(0.2)
     slot.empty()
     cache[key] = build_analysis(prepared, job.future.result())
+    usage.event("run", "ok", since=since, target=friendly(config.target), predictors=len(config.features), rows=len(prepared.y))
     while len(cache) > _RESULTS_MAX:
         cache.pop(next(iter(cache)))
     return cache[key]
@@ -343,7 +298,7 @@ PAGES = (
 )
 
 
-def _hidden_pages(render) -> None:
+def _hidden_pages(render, failed: str = "") -> None:
     """Register every page, hidden, each drawing ``render`` (the landing page, or a failed run).
 
     Before a run there is nothing for the pages to show, and the app used to return before
@@ -354,8 +309,9 @@ def _hidden_pages(render) -> None:
     address resolves, the stale links go, and the page the reader was on comes back after Run.
     """
     def page() -> None:
-        render()
-        _render_footer()
+        with usage.drawing("Start", failed=failed):
+            render()
+            _render_footer()
 
     st.navigation([st.Page(page, title=title, icon=icon, url_path=path, default=(i == 0))
                    for i, (_, title, icon, path) in enumerate(PAGES)], position="hidden").run()
@@ -402,6 +358,7 @@ def _store(df: pd.DataFrame, label: str, url: str = "") -> None:
 
 def _start_over() -> None:
     """Runs before the rerun, so nothing from the old analysis is drawn again."""
+    usage.event("session", "reset", by="Start over")
     for key in _RUN_KEYS:
         st.session_state.pop(key, None)
     keep_columns("aarambh_model", [])
@@ -435,6 +392,7 @@ def _rail_cold(slot) -> str | None:
         return None
     if not (url or upload):
         return "Paste a Google Sheets link first." if source == SHEET_LINK else "Choose a file first."
+    since = time.perf_counter()
     try:
         if upload:
             progress_bar(slot, 4, "Reading the File", upload.name)
@@ -444,7 +402,9 @@ def _rail_cold(slot) -> str | None:
         config = kept_config(df) or default_config(df)
     except Exception as exc:                                  # noqa: BLE001 — any malformed source ends up here
         slot.empty()
+        usage.event("source", "failed", "uploaded file" if upload else "sheet", since=since, why=str(exc))
         return str(exc)
+    usage.event("source", "ok", "uploaded file" if upload else "sheet", since=since, rows=len(df))
     _store(df, label, url)
     st.session_state["run_params"] = config
     st.rerun()
@@ -488,10 +448,13 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
     url = st.session_state.get("data_url")
     if url and st.button("Refresh data", width="stretch", help="Fetch the sheet again now, bypassing the hourly cache."):
         load_sheet.clear()
+        since = time.perf_counter()
         try:
             _store(_fetch(url, slot), "Google Sheet", url)
+            usage.event("source", "live", "sheet", since=since, rows=len(st.session_state["data"]), by="refresh")
         except Exception as exc:                              # noqa: BLE001 — keep the last good sheet
             slot.empty()
+            usage.event("source", "failed", "sheet", since=since, why=str(exc), instead="the sheet already here")
             st.session_state["pending_notice"] = {
                 "kind": "warning", "title": "Refresh failed",
                 "body": f"The sheet could not be fetched ({html.escape(str(exc)[:200])}). Showing the last good data."}
@@ -516,6 +479,8 @@ def main() -> None:
     capture_library_output()
     console.banner(PRODUCT_NAME.upper(), VERSION, "Fair Value · Gap · Conviction · Track Record",
                    {"Maintainer": COMPANY, "Engine": "walk-forward ensemble · five lookbacks · placebo record"})
+    usage.begin()
+    usage.view(window=st.session_state.get("tf_selected"), theme=theme_choice())
     progress_slot = st.empty()
 
     # ─── The control rail ──────────────────────────────────────────────────
@@ -536,7 +501,7 @@ def main() -> None:
     if problem:
         _hidden_pages(lambda: render_empty_state(
             "The data could not be read", problem, eyebrow="Run failed",
-            action_label="Check the source in the rail, then Run analysis again"))
+            action_label="Check the source in the rail, then Run analysis again"), failed="the data could not be read")
         return
     if not loaded:
         _hidden_pages(render_landing_page)
@@ -546,16 +511,18 @@ def main() -> None:
         a = _run(df, params, progress_slot)
     except InputError as exc:
         reason = str(exc)
+        usage.event("run", "refused", once=True, target=friendly(params.target), why=reason)
         _hidden_pages(lambda: render_empty_state(
             "These inputs cannot be analysed", reason, eyebrow="Nothing to read",
-            action_label="Change the model in the rail, then Run"))
+            action_label="Change the model in the rail, then Run"), failed="these inputs cannot be analysed")
         return
     except Exception as exc:                                  # noqa: BLE001 — a boundary, not a crash
         progress_slot.empty()
         reason = str(exc)
+        usage.event("run", "failed", target=friendly(params.target), why=f"{type(exc).__name__}: {exc}")
         _hidden_pages(lambda: render_empty_state(
             "The analysis could not run", reason, eyebrow="Run failed",
-            action_label="Check the model in the rail, then Re-run analysis"))
+            action_label="Check the model in the rail, then Re-run analysis"), failed="the analysis failed")
         return
 
     name = friendly(params.target)
@@ -594,15 +561,16 @@ def main() -> None:
         try:
             fn()
         except Exception as exc:                              # noqa: BLE001 — one page, not the app
-            console.error(f"{title}: {type(exc).__name__}: {exc}")
+            usage.broken(title, exc)
             render_empty_state(f"{title} could not be drawn", str(exc), eyebrow="Page error",
                                action_label="Try Refresh data, or another target")
 
     def _page(title: str, render, windowed: bool = False):
         def page() -> None:
-            _shell(windowed=windowed)
-            _safe(title, render)
-            _render_footer()
+            with usage.drawing(title, target=name):
+                _shell(windowed=windowed)
+                _safe(title, render)
+                _render_footer()
         return page
 
     # Fair Value leads: it is the instrument, and every reading in the app is taken off it.

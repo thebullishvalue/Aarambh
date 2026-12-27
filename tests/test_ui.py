@@ -110,12 +110,3 @@ def test_notices_escape_names_from_the_sheet():
     notices = correl.notices_for(a, pd.Timestamp("2027-01-10").date())
     assert {"Older data", "No benchmark"} <= {n["title"] for n in notices}
     assert all("<b>" not in n["body"] for n in notices)
-
-
-def test_updated_code_is_dropped_once():
-    class Module:
-        pass
-
-    modules = {name: Module() for name in ("aarambh", "aarambh.engine", "ui.charts", "logger_config", "pandas")}
-    correl.drop_stale_modules(123.0, modules)
-    assert set(modules) == {"logger_config", "pandas"}, "the family console and libraries stay loaded"

@@ -15,6 +15,7 @@ import streamlit as st
 from config import friendly
 from ui import format as fmt
 from ui.components import render_kpi_strip, render_section_header, render_table_panel
+from ui import usage
 
 
 def daily_table(view: pd.DataFrame, target: str) -> pd.DataFrame:
@@ -63,7 +64,8 @@ def render(a, view: pd.DataFrame, tf: str, label: str) -> None:
 
     def _download() -> None:
         st.download_button("Download CSV", view.to_csv(index_label="Date" if a.dated else "Row").encode("utf-8"),
-                           f"{safe}_fair_value_{span}.csv", "text/csv", type="secondary")
+                           f"{safe}_fair_value_{span}.csv", "text/csv", type="secondary",
+                           on_click=lambda: usage.event("export", "ok", "daily table as CSV", rows=len(view)))
 
     render_table_panel(table, key="data-daily", window=True, index_label="Date" if a.dated else "Row",
                        context=f"{name} · {tf} · {len(table):,} sessions · newest first", max_height=560,
