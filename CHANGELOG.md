@@ -13,6 +13,13 @@ _Nothing yet._
 
 ---
 
+## [4.6.4] - 2026-12-28 — A card's note stays on the page
+### Fixed
+- **The note behind the small ? on a card is whole.** On a phone the left card's note could run off the page. A note
+  is now a little wider than its card, wherever the card stands.
+
+---
+
 ## [4.6.3] - 2026-12-28 — Streamlit's check is not a visitor
 ### Fixed
 - **The log keeps to those who use the app.** Streamlit runs the app by itself every few minutes to see that it works, and
