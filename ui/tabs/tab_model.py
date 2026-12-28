@@ -41,15 +41,16 @@ def quality_cards(a) -> list[dict]:
     ]
 
 
-def closing_words(target: float, fair: float, name: str) -> str:
-    """Which side closes a gap, in words, from the share each covers."""
+def closing_words(who: str, name: str) -> str:
+    """Which side closes a gap, in words."""
     return {
         "": "Too little history to say.",
         "neither": "Neither: gaps have not tended to close in that time.",
         "fair": f"Mostly fair value, which comes to meet {name}. A gap says little about where {name} goes next.",
         "target": f"Mostly {name}, which moves back towards fair value.",
-        "both": f"Both: {name} and fair value move towards each other.",
-    }[who_closes(target, fair)]
+        "varies": f"It varies. In some years {name} moved back to fair value, in others fair value came to meet it, so a "
+                  f"gap alone does not say which will move.",
+    }[who]
 
 
 def gap_rows(a) -> list[tuple[str, str, str]]:
@@ -71,7 +72,7 @@ def gap_rows(a) -> list[tuple[str, str, str]]:
         ("Does it settle back?", settles, f"ADF p {fmt.pvalue(adf)} · KPSS p {fmt.pvalue(kpss)}"),
         ("Do its moves reverse?", reverses, f"Hurst {hurst:.2f}"),
         ("Is its speed steady?", stable, f"Half-life {a.signal['ou_half_life']:.0f} vs {a.signal['ou_half_life_full']:.0f}"),
-        ("What closes it?", closing_words(target, fair, name),
+        ("What closes it?", closing_words(who_closes(a.signal), name),
          f"{HEADLINE_HORIZON} sessions · {name} {fmt.signed(target * 100, 0)}% · fair value {fmt.signed(fair * 100, 0)}%"
          if np.isfinite(target) else ""),
     ]

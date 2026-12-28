@@ -519,6 +519,15 @@ class TestCircularPredictors:
         assert "PB" not in flagged
         assert "YIELD" not in flagged
 
+    def test_a_short_sheet_is_not_refused_for_a_shared_price(self):
+        """Over one quiet year PE and PB track each other at 0.95 to 0.99; 1/PE, even rounded, is above 0.998."""
+        rng = np.random.default_rng(22)
+        price = 20 * np.exp(np.cumsum(rng.standard_normal(250) * 0.008))
+        df = pd.DataFrame({"PE": price, "PB": price / 7 * np.exp(np.cumsum(rng.standard_normal(250) * 0.0015)),
+                           "EY": (100 / price).round(2)})
+        assert 0.95 < df["PE"].corr(df["PB"]) < 0.99
+        assert [n for n, _ in core.find_circular_predictors(df, "PE", ["PB", "EY"])] == ["EY"]
+
     def test_handles_missing_and_short_columns(self, frame):
         assert core.find_circular_predictors(frame, "NOPE", ["PB"]) == []
         assert core.find_circular_predictors(frame, "PE", ["ABSENT"]) == []
@@ -667,6 +676,29 @@ class TestCleaning:
         assert data.splice_definition_breaks(unrelated, price)[1] == []
         assert data.splice_definition_breaks(price, None)[1] == []
 
+    def test_one_mistyped_value_does_not_switch_the_rescaling_off(self):
+        rng = np.random.default_rng(15)
+        price = 100 * np.exp(np.cumsum(rng.standard_normal(3000) * 0.01))
+        pe = price / 5 * np.exp(rng.standard_normal(3000) * 0.0005)
+        broken = pe.copy()
+        broken[2000:] *= 0.82
+        broken[1000] /= 10
+        adjusted, breaks = data.splice_definition_breaks(broken, price)
+        assert breaks == [1000, 1001, 2000]
+        np.testing.assert_allclose(adjusted, pe * 0.82, rtol=0.01)
+
+    def test_dates_with_a_time_zone_and_from_the_future(self):
+        zoned = data.parse_dates(pd.Series(["2024-01-01T00:00:00+05:30", "2024-01-02T00:00:00+05:30"]))
+        assert zoned.dt.tz is None and zoned.iloc[1] == pd.Timestamp("2024-01-02")
+        assert data.parse_dates(zoned.dt.tz_localize("Asia/Kolkata")).dt.tz is None
+        df = pd.DataFrame({"D": ["01/02/2024", "02/02/2099", "03/02/2024"], "PE": [1.0, 2.0, 3.0]})
+        assert data.clean_data(df, "PE", [], "D")["PE"].tolist() == [1.0, 3.0]
+
+    def test_a_date_column_without_dates_says_so(self):
+        df = pd.DataFrame({"D": ["x"] * 200, "PE": np.arange(200.0), "Y": np.arange(200.0) % 7})
+        with pytest.raises(analysis.InputError, match="No date could be read in D"):
+            analysis.prepare(df, analysis.Config("PE", "D", None, ("Y",)))
+
     def test_a_series_that_only_leans_on_the_index_is_never_rescaled(self):
         """Market breadth correlates 0.6 with the index, and its ordinary days were spliced 86 times."""
         rng = np.random.default_rng(10)
@@ -728,6 +760,13 @@ class TestWhoClosesTheGap:
         closes = 1 - 0.9 ** 20
         assert core.gap_closing(anchor + gap, anchor, 20) == pytest.approx((closes, 0), abs=0.12)
         assert core.gap_closing(anchor, anchor - gap, 20) == pytest.approx((0, closes), abs=0.12)
+
+    def test_a_side_is_named_only_when_every_quarter_agrees(self):
+        def who(target, fair, quarters):
+            return analysis.who_closes({"target_closes": target, "fair_closes": fair, "closes_by_quarter": quarters})
+        assert who(0.05, 0.45, [(0.1, 0.4)] * 4) == "fair" and who(0.4, 0.1, [(0.4, 0.1)] * 4) == "target"
+        assert who(0.05, 0.45, [(0.25, 0.18), (0.12, 0.34), (-0.15, 0.57), (0.47, 0.37)]) == "varies"
+        assert who(-0.3, 0.1, [(0.1, 0.1)] * 4) == "neither" and who(0.1, 0.4, [(np.nan, 0.1)] * 4) == ""
 
     def test_too_short_or_no_gap(self):
         assert np.isnan(core.gap_closing(np.arange(10.0), np.zeros(10), 20)).all()

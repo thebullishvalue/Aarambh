@@ -15,6 +15,7 @@ os.environ["GOOGLE_SHEET_URL"] = ""
 import correl
 from aarambh.analysis import Config, build_analysis, judge, lookback_state, prepare, run_engine
 from ui import charts
+from ui import format as fmt
 from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
 from ui.verdict import build_read, record_word
 
@@ -110,7 +111,6 @@ def test_notices_escape_names_from_the_sheet():
     notices = correl.notices_for(a, pd.Timestamp("2027-01-10").date())
     assert {"Older data", "No benchmark"} <= {n["title"] for n in notices}
     assert all("<b>" not in n["body"] for n in notices)
-    assert "A date in the future" in {n["title"] for n in correl.notices_for(a, pd.Timestamp("2026-12-01").date())}
 
 
 def test_notices_say_what_was_rescaled_and_what_stopped():
@@ -124,6 +124,12 @@ def test_notices_say_what_was_rescaled_and_what_stopped():
     assert "PB on" in bodies["Rescaled history"] and "(9 sessions)" in bodies["Predictors not updated"]
 
 
+def test_the_tape_leaves_off_what_the_sheet_stopped_keeping():
+    df = _frame().assign(INDIAVIX=15.0)
+    df.loc[df.index[-9:], "INDIAVIX"] = np.nan
+    assert "INDIA VIX" not in correl.tape_frame(df, Config("PE", "DATE", "NIFTY", ("IN10Y",)))
+
+
 def test_the_tape_shows_a_blank_cell_as_the_last_move_not_as_no_change():
     df = _frame().assign(INDIAVIX=15.0)
     df.loc[df.index[-3:], "INDIAVIX"] = [16.0, 20.0, np.nan]
@@ -134,7 +140,35 @@ def test_the_tape_shows_a_blank_cell_as_the_last_move_not_as_no_change():
 
 def test_the_model_page_says_which_side_closes_the_gap():
     words = tab_model.closing_words
-    assert words(0.1, 0.4, "PE").startswith("Mostly fair value") and words(0.4, 0.1, "PE").startswith("Mostly PE")
-    assert words(0.3, 0.3, "PE").startswith("Both") and words(-0.2, 0.1, "PE").startswith("Neither")
-    assert words(-0.1, 0.5, "PE").startswith("Mostly fair value")
-    assert words(float("nan"), 0, "PE").startswith("Too little")
+    for who, start in (("fair", "Mostly fair value"), ("target", "Mostly PE"), ("neither", "Neither"),
+                       ("varies", "It varies"), ("", "Too little")):
+        assert words(who, "PE").startswith(start)
+
+
+def _notices(df, today="2026-12-24"):
+    config = Config(target="PE", date="DATE", benchmark="NIFTY", features=("IN10Y",))
+    prepared = prepare(df, config)
+    return {n["title"]: n for n in correl.notices_for(
+        build_analysis(prepared, run_engine(prepared, lambda *_: None)), pd.Timestamp(today).date())}
+
+
+def test_a_date_in_the_future_is_left_out_and_named():
+    df = _frame()
+    df.loc[300, "DATE"] = "05/01/2099"
+    assert "05/01/2099" in _notices(df)["A date in the future"]["body"]
+
+
+def test_a_mistyped_value_is_told_from_a_change_of_definition():
+    df = _frame()
+    df.loc[:200, "PE"] *= 1.3
+    df.loc[300, "PE"] /= 10
+    n = _notices(df)
+    assert fmt.when(pd.to_datetime(df["DATE"][300], dayfirst=True)) in n["A value out of line"]["body"]
+    assert n["Rescaled history"]["kind"] == "info" and n["Rescaled history"]["body"].count(" 20") == 1
+    df = _frame()
+    df.loc[df.index[-1], "PE"] *= 1.4
+    assert _notices(df)["Rescaled history"]["kind"] == "warning"
+
+
+def test_a_long_weekend_is_not_older_data():
+    assert "Older data" not in _notices(_frame(), "2026-12-25") and "Older data" in _notices(_frame(), "2027-01-10")

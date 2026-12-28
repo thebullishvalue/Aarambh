@@ -13,6 +13,24 @@ _Nothing yet._
 
 ---
 
+## [4.6.1] - 2026-12-28 — A second pass
+### Fixed
+- **What closes a gap was put too strongly in 4.6.0.** "Mostly fair value" is true of the average since 2006, but PE's share
+  ran from −16% to 42% over four equal parts of the history, and it led in the first, 2006 to 2011. A side is now named only when it leads in every quarter of the history; on the source sheet
+  the app says that it varies.
+- **One mistyped value no longer switches the rescaling off.** A single PE typed ten times too small, anywhere in 20 years, left both
+  of NSE's changes uncorrected. A value that jumps away and back the next session is now named as a likely typo, and a change found on
+  the latest row carries a warning.
+- **A short sheet is no longer refused because of PB.** Over a quiet year PB and PE can correlate above 0.95, and the default model was
+  stopped for "restating the target" in about a fifth of one-year stretches. The limit is 0.99; an earnings yield still scores 0.998.
+- **A row dated in the future is left out and named.** One mistyped year became the session every page described.
+- Dates written with a time zone work; they crashed the page. A date column without a readable date says so.
+- **The tape leaves off a series the sheet stopped keeping.** India VIX and USD/INR ended in May 2026 and showed their last move.
+- "Older data" no longer appears after a long weekend with nothing newer to be had.
+- Record figures quoted in The Reading are averages over signal days, and now say so.
+
+---
+
 ## [4.6.0] - 2026-12-28 — An audit of the whole system
 ### Fixed
 - **NSE's change to PB no longer looks like the market moving.** On 29 Sep 2023 PB fell from 4.43 to 3.46 while the index rose. Fair

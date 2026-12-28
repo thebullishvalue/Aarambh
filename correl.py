@@ -27,7 +27,7 @@ import boot
 
 for attempt in boot.attempts():
     with attempt:
-        from aarambh.analysis import Analysis, Config, InputError, build_analysis, prepare, run_engine
+        from aarambh.analysis import STALE_PREDICTOR_ROWS, Analysis, Config, InputError, build_analysis, prepare, run_engine
         from aarambh.data import clean_data, coerce_numeric_text, load_google_sheet
         from aarambh.engine import DEFAULT_BENCHMARK, DEFAULT_PREDICTORS
         from aarambh.jobs import JobRegistry, analysis_key
@@ -213,12 +213,14 @@ def window_view(a: Analysis, tf: str) -> pd.DataFrame:
 
 def tape_frame(df: pd.DataFrame, config: Config) -> pd.DataFrame:
     """The tape: the series worth watching daily, from the sheet the run was made on. Each shows its own last
-    two values: with a blank last cell filled in, a series not published yet read as "0.00%", unchanged."""
+    two values: with a blank last cell filled in, a series not published yet read as "0.00%", unchanged. One the
+    sheet stopped keeping is left off, since its last move is not news."""
     columns = [c for c in TAPE if c in df.columns and pd.api.types.is_numeric_dtype(df[c])]
     if not columns:
         return pd.DataFrame()
     data = clean_data(df, columns[0], columns[1:], config.date, fill=False)
-    last_two = {TAPE[c]: data[c].dropna().tail(2).tolist() for c in columns}
+    last_two = {TAPE[c]: data[c].dropna().tail(2).tolist() for c in columns
+                if data[c].tail(STALE_PREDICTOR_ROWS + 1).notna().any()}
     return pd.DataFrame({name: values for name, values in last_two.items() if len(values) == 2})
 
 
@@ -228,28 +230,42 @@ def notices_for(a: Analysis, today: dt.date) -> list[dict]:
     target = html.escape(friendly(a.config.target))
     if a.dated:
         age = (pd.Timestamp(today) - a.asof.normalize()).days
-        if age < 0:
-            out.append({"kind": "warning", "title": "A date in the future",
-                        "body": f"The sheet's last row is dated {fmt.when(a.asof)}, which has not come yet. Check it for "
-                                f"a typo: every reading on this page is taken from that row."})
-        if age > STALE_DATA_DAYS:
+        if age > STALE_DATA_DAYS and sessions_between(a.asof, today - dt.timedelta(days=1)) > 1:
             out.append({"kind": "warning", "title": "Older data",
                         "body": f"The sheet's last row is {fmt.when(a.asof)}, {age} days ago. Every reading describes "
                                 f"that session."})
     if not a.config.benchmark:
         out.append({"kind": "warning", "title": "No benchmark",
                     "body": f"The record measures moves in {target}, not returns. Pick a benchmark in the rail."})
-    if p.breaks:
-        jumps = " and ".join(
+    typos = {c: [i for i in rows if i + 1 in rows] for c, rows in p.breaks.items()}
+    typos = {c: rows for c, rows in typos.items() if rows}
+    breaks = {c: [i for i in rows if i not in typos.get(c, []) and i - 1 not in typos.get(c, [])] for c, rows in p.breaks.items()}
+    breaks = {c: rows for c, rows in breaks.items() if rows}
+
+    def places(found: dict) -> str:
+        return " and ".join(
             f"{html.escape(friendly(c))} on " + ", ".join(fmt.when(p.dates.iloc[i]) if a.dated else f"row {i}" for i in rows)
-            for c, rows in p.breaks.items())
-        out.append({"kind": "info", "title": "Rescaled history",
+            for c, rows in found.items())
+
+    if typos:
+        out.append({"kind": "warning", "title": "A value out of line",
+                    "body": f"{places(typos)} jumped away from the benchmark and back the next session, as a typo does. It "
+                            f"is scaled to fit its neighbours. Check the sheet."})
+    if breaks:
+        jumps = places(breaks)
+        latest = any(len(p.y) - 1 in rows for rows in breaks.values())
+        out.append({"kind": "warning" if latest else "info", "title": "Rescaled history",
                     "body": f"A jump the benchmark did not share points to a change in how a ratio is calculated: {jumps}. "
-                            f"Earlier values are rescaled to the current basis."})
+                            f"Earlier values are rescaled to the current basis."
+                            + (" The last one is on the latest row: make sure it is not a typo." if latest else "")})
     if p.stale:
         late = ", ".join(f"{html.escape(friendly(c))} ({k} sessions)" for c, k in p.stale.items())
         out.append({"kind": "warning", "title": "Predictors not updated",
                     "body": f"The sheet has no recent value for {late}. Fair value uses the last one it has."})
+    if p.future:
+        shown = html.escape(", ".join(p.future[:5])) + (" …" if len(p.future) > 5 else "")
+        out.append({"kind": "warning", "title": "A date in the future",
+                    "body": f"Rows dated after today are left out: {shown}. Check the sheet for a typo."})
     if p.duplicate_rows:
         shown = html.escape(", ".join(p.duplicates[:5])) + (" …" if len(p.duplicates) > 5 else "")
         out.append({"kind": "info", "title": f"{p.duplicate_rows} repeated date{'s' * (p.duplicate_rows != 1)}",

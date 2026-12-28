@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .data import clean_data, parse_dates, splice_definition_breaks
+from .data import clean_data, future_dated, parse_dates, splice_definition_breaks
 from .engine import (
     CONVICTION_WEAK,
     FORWARD_HORIZONS,
@@ -61,6 +61,7 @@ class Prepared:
     breaks: dict[str, list[int]]          # column -> rows where its definition changed
     duplicates: list[str]                 # date labels that repeat an earlier row
     duplicate_rows: int
+    future: list[str] = field(default_factory=list)          # date labels after today, left out
     stale: dict[str, int] = field(default_factory=dict)      # predictor -> sessions its last value is carried over
 
 
@@ -103,6 +104,9 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
         raise InputError("No predictor is selected. Fair value needs at least one.")
 
     data = clean_data(df, config.target, features + ([config.benchmark] if config.benchmark else []), config.date)
+    if config.date and not parse_dates(df[config.date]).notna().any():
+        raise InputError(f"No date could be read in {config.date}. Pick another date column, or None to use the rows "
+                         f"in sheet order.")
     if len(data) < MIN_DATA_POINTS:
         raise InputError(f"Only {len(data)} usable rows were found, and the walk-forward model needs at least "
                          f"{MIN_DATA_POINTS}.")
@@ -114,9 +118,12 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
                          f"target by construction, and the gap would be rounding error.")
 
     labels: list[str] = []
-    rows = 0
+    rows, future = 0, []
     if config.date:
         dates = parse_dates(df[config.date])
+        ahead = future_dated(dates)
+        future = df.loc[ahead, config.date].astype(str).unique().tolist()
+        dates = dates.mask(ahead)
         repeated = dates.notna() & dates.duplicated(keep="first")
         rows = int(repeated.sum())
         labels = df.loc[repeated, config.date].astype(str).unique().tolist()
@@ -135,7 +142,7 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
         dates=pd.to_datetime(data[config.date]) if config.date else pd.Series(np.arange(len(data))),
         X=data[features].to_numpy(dtype=float), y=data[config.target].to_numpy(dtype=float), benchmark=benchmark,
         breaks=breaks, duplicates=labels, duplicate_rows=rows,
-        stale={f: k for f, k in carried.items() if k > STALE_PREDICTOR_ROWS},
+        future=future, stale={f: k for f, k in carried.items() if k > STALE_PREDICTOR_ROWS},
     )
 
 
@@ -190,14 +197,22 @@ def side_verdict(performance: dict, side: str) -> tuple[str, int]:
     return "TOO FEW", HEADLINE_HORIZON
 
 
-def who_closes(target: float, fair: float) -> str:
-    """Which side does the closing of a gap, from the share each covers: "target", "fair", "both",
-    "neither", or "" when it cannot be said."""
-    if not (np.isfinite(target) and np.isfinite(fair)):
+def who_closes(signal: dict) -> str:
+    """Which side does the closing of a gap: "target", "fair", "neither", "varies", or "" when it cannot be said.
+
+    A side is named only when it did more than twice as much over the whole history and led in every
+    quarter of it. One stretch of years can carry the average: on NIFTY PE it is 2016 to 2021.
+    """
+    target, fair, quarters = signal["target_closes"], signal["fair_closes"], signal["closes_by_quarter"]
+    if not np.isfinite([target, fair, *np.ravel(quarters)]).all():
         return ""
     if target + fair <= 0:
         return "neither"
-    return "fair" if fair > 2 * target else "target" if target > 2 * fair else "both"
+    if fair > 2 * target and all(f > t for t, f in quarters):
+        return "fair"
+    if target > 2 * fair and all(t > f for t, f in quarters):
+        return "target"
+    return "varies"
 
 
 def lookbacks(ts: pd.DataFrame) -> list[int]:

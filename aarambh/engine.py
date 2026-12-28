@@ -105,7 +105,10 @@ DEFAULT_PREDICTORS = (
 
 # A predictor correlated with the target or its reciprocal at or above this is the
 # target restated (an earnings-yield column is exactly 1/PE), and blocks the run.
-CIRCULARITY_CORR_LIMIT = 0.95
+# On the source sheet 1/PE, rounded to two decimals, never falls below 0.998 in any
+# window of 80 rows or more. PB, which is no restatement, passes 0.95 in a fifth of
+# one-year windows and 0.99 in none, so at 0.95 a short sheet was refused for nothing.
+CIRCULARITY_CORR_LIMIT = 0.99
 
 # Benchmark price column used to validate signals against forward RETURNS rather
 # than forward change in the target. A fair-value signal on a PE ratio is only
@@ -686,6 +689,7 @@ class FairValueEngine:
             "theta_stable": self.ou_params["theta_stable"],
             "target_closes": self.ou_params["target_closes"],
             "fair_closes": self.ou_params["fair_closes"],
+            "closes_by_quarter": self.ou_params["closes_by_quarter"],
         }
 
     def get_model_stats(self) -> dict:
@@ -1010,9 +1014,12 @@ class FairValueEngine:
                     console.warning(f"Stationarity tests: {e}")
 
         ratio = theta / theta_full
-        target_closes, fair_closes = gap_closing(self.y, self.predictions, FORWARD_HORIZONS[-1])
+        horizon = FORWARD_HORIZONS[-1]
+        target_closes, fair_closes = gap_closing(self.y, self.predictions, horizon)
+        quarters = np.array_split(np.arange(MIN_TRAIN_SIZE, self.n_samples), 4)
         self.ou_params = {
             "target_closes": target_closes, "fair_closes": fair_closes,
+            "closes_by_quarter": [gap_closing(self.y[q], self.predictions[q], horizon) for q in quarters],
             "theta": theta, "mu": mu, "sigma": sigma,
             "half_life": np.log(2) / theta,
             "half_life_full": np.log(2) / theta_full,

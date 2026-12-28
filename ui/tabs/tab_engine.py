@@ -87,8 +87,10 @@ def reading(a) -> list[str]:
              if cheap or dear else f"**none of the {n}** lookbacks finds the gap unusual")
     past = a.ts["ConvictionBounded"].iloc[-11] if len(a.ts) > 10 else np.nan
     moved = "" if not np.isfinite(past) else f" Two weeks ago it was {fmt.signed(past, 0)}."
-    how = {"fair": f"Over the full history it was mostly fair value that moved to meet {name}, not the other way round. ",
-           "target": f"Over the full history it was mostly {name} that moved back. "}.get(who_closes(s["target_closes"], s["fair_closes"]), "")
+    how = {"fair": f"In every part of the history it was mostly fair value that moved to meet {name}. ",
+           "target": f"In every part of the history it was mostly {name} that moved back. ",
+           "varies": f"That can be {name} moving back or fair value coming to meet it: the history has both. ",
+           }.get(who_closes(s), "")
     return [
         f"{name} is **{s['actual']:,.2f}**, {gap_phrase(a)} the **{s['fair_value']:,.2f}** its "
         f"{len(a.config.features)} predictors imply today.",
@@ -110,7 +112,7 @@ def watch(a) -> list[str]:
         r = row[side]
         if not r["count"]:
             return f"There has been no {side.upper()} signal in this history."
-        return (f"In the {HEADLINE_HORIZON} sessions after the {r['episodes']} past {side.upper()} episodes, {measured} "
+        return (f"In the {HEADLINE_HORIZON} sessions after a {side.upper()} day ({r['episodes']} past episodes), {measured} "
                 f"averaged {fmt.signed(r['avg'])}%, against {fmt.signed(row['bench_avg'])}% for any session.")
 
     if call == "HOLD":

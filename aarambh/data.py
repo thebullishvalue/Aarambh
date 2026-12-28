@@ -83,7 +83,7 @@ def parse_dates(values: pd.Series) -> pd.Series:
     the earlier entry in ``DATE_FORMATS``.
     """
     if pd.api.types.is_datetime64_any_dtype(values):
-        return values
+        return _local(values)
 
     text = values.astype("string").str.strip()
     present = text.notna() & (text != "")
@@ -105,8 +105,18 @@ def parse_dates(values: pd.Series) -> pd.Series:
     if best is None or best_key[0] < n_present:
         # Leftovers in an unexpected format: parse them one by one, day-first.
         fallback = pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=True)
-        best = fallback if best is None else best.fillna(fallback)
+        best = _local(fallback) if best is None else best.fillna(_local(fallback))
     return best
+
+
+def _local(dates: pd.Series) -> pd.Series:
+    """The dates as written, without a time zone: one that had it could not be compared with the rest."""
+    return dates.dt.tz_localize(None) if getattr(dates.dtype, "tz", None) is not None else dates
+
+
+def future_dated(dates: pd.Series) -> pd.Series:
+    """Rows dated after today, which only a typo can be. A day's grace covers a server behind India's clock."""
+    return dates > pd.Timestamp.now() + pd.Timedelta(days=1)
 
 
 def coerce_numeric_text(df: pd.DataFrame) -> pd.DataFrame:
@@ -137,7 +147,8 @@ def clean_data(
 
     With a date column, rows are sorted chronologically and only the first
     row for each date is kept, so a mistyped duplicate date cannot splice an
-    observation into the wrong place in the series.
+    observation into the wrong place in the series. A row dated in the future is left
+    out: sorted last, one mistyped year became the session every page describes.
 
     Gaps are filled forwards only. A series that starts late keeps its leading
     NaNs: filling them backwards would hand the model values from years ahead.
@@ -157,7 +168,7 @@ def clean_data(
 
     if date_col and date_col in data.columns:
         data[date_col] = parse_dates(data[date_col])
-        data = data.dropna(subset=[date_col]).sort_values(date_col, kind="stable")
+        data = data[~future_dated(data[date_col])].dropna(subset=[date_col]).sort_values(date_col, kind="stable")
         data = data.drop_duplicates(subset=[date_col], keep="first")
 
     numeric_cols = [c for c in valid_cols if c != date_col]
@@ -196,12 +207,15 @@ def splice_definition_breaks(
     with np.errstate(divide="ignore", invalid="ignore"):
         dy, dp = np.diff(np.log(y)), np.diff(np.log(price))
     ok = np.isfinite(dy) & np.isfinite(dp)
-    if ok.sum() < MIN_DATA_POINTS or min(dy[ok].std(), dp[ok].std()) < 1e-12:
+    gap = np.where(ok, dy - dp, 0.0)
+    # Judged on the days without a jump: one mistyped value outweighed 20 years of the rest, and
+    # with it in, nothing was ever rescaled.
+    plain = ok & (np.abs(gap) <= limit)
+    if plain.sum() < MIN_DATA_POINTS or min(dy[plain].std(), dp[plain].std()) < 1e-12:
         return y, []
-    if np.corrcoef(dy[ok], dp[ok])[0, 1] < 0.5:
+    if np.corrcoef(dy[plain], dp[plain])[0, 1] < 0.5:
         return y, []
 
-    gap = np.where(ok, dy - dp, 0.0)
     usual = 1.4826 * np.median(np.abs(gap[ok] - np.median(gap[ok])))      # robust: the breaks do not widen it
     if usual * DEFINITION_BREAK_SIGMAS > limit:
         return y, []

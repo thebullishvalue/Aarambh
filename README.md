@@ -6,7 +6,7 @@
 
 Fair Value · Gap · Conviction · Track Record
 
-[![Version](https://img.shields.io/badge/version-4.6.0-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
+[![Version](https://img.shields.io/badge/version-4.6.1-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
 
 </div>
 
@@ -42,7 +42,7 @@ Measured on the source sheet, 5,074 trading days from 8 Jun 2006 to 28 Dec 2026,
 
 **3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.2).
 
-**4. A gap closes, but mostly not by PE moving.** Over 20 sessions fair value covers about 46% of a gap by moving to meet PE, and PE covers about 5% by moving to fair value. "Cheap" describes today; it says little about where PE goes next. The Model page shows this for whatever is being analysed.
+**4. A gap closes, but not always by PE moving.** Over 20 sessions fair value has covered about 46% of a gap by moving to meet PE, and PE about 5% by moving to fair value. The average hides how much that moves: over four equal parts of the history PE's share was 28%, 11%, −16% and 42%, and it led only in the first, 2006 to 2011. So "cheap" does not say which of the two will move. The Model page shows this for whatever is being analysed.
 
 **5. PB and DY are a choice, not a finding.** They share the index price with PE, so with them in, the gap mostly compares earnings with book value and dividends. Without them it compares PE with yields and breadth. 20-day BUY excess is +1.59% with and +0.79% without; the difference is not significant (p = 0.22). They stay in the defaults because the source sheet selects them.
 
@@ -77,7 +77,7 @@ The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secre
 - **Changing the target, benchmark, date column or predictors does nothing until you press Run →.**
 - **Refresh data** fetches the sheet again and re-runs only if it changed. If the fetch fails, the last good data stays on screen.
 - **Start over** clears the session.
-- A predictor that restates the target (correlation of 0.95 or more with it or its reciprocal, such as an earnings yield against a PE) **stops the analysis**.
+- A predictor that restates the target (correlation of 0.99 or more with it or its reciprocal, such as an earnings yield against a PE) **stops the analysis**.
 
 ### Data
 
@@ -85,7 +85,7 @@ Any table with numeric columns works. The default layout:
 
 | Column | Role |
 |---|---|
-| `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept. |
+| `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept; a row dated in the future is left out. |
 | `NIFTY50_PE` | Target. A row without one is left out. |
 | `NIFTY` | Benchmark, for measuring returns |
 | `AD_RATIO`, `REL_AD_RATIO`, `REL_BREADTH`, `COUNT` | Predictors: market breadth |
@@ -156,7 +156,7 @@ Signals come in runs lasting weeks, so 775 BUY days are only about 30 separate e
 
 On 31 March 2021 NSE moved the index PE to consolidated earnings, and PE fell from 40.43 to 33.20 on a day the index fell 1%. Unadjusted, this gave weeks of false BUY signals. On 29 September 2023 PB fell from 4.43 to 3.46 on a day the index rose 1.7%; as a predictor it took fair value down by 3 points and gave weeks of false SELL signals.
 
-When a price-linked ratio, the target or a predictor, moves over 10% more than the benchmark in a day, earlier values are rescaled, as for a stock split, and the app says so. The `Actual` column therefore shows rescaled values before that date. Price-linked means that the ratio follows the benchmark so closely, day by day, that such a jump is at least ten times its usual distance; market breadth does not qualify.
+When a price-linked ratio, the target or a predictor, moves over 10% more than the benchmark in a day, earlier values are rescaled, as for a stock split, and the app says so. The `Actual` column therefore shows rescaled values before that date. Price-linked means that the ratio follows the benchmark so closely, day by day, that such a jump is at least ten times its usual distance; market breadth does not qualify. A jump that reverses the next session is a typo, and the app says that instead.
 
 Dividend yield is not covered. NSE's own figure went from 1.24 to 1.52 on 9 October 2026. A jump in dividends can be real, and nothing in the sheet tells the two apart, so the week of SELL that followed (14 to 21 October) stands in the record.
 
@@ -171,7 +171,7 @@ aarambh/            the engine, no UI: engine (model, signals, statistics), data
                     jobs (one shared background run per configuration)
 ui/                 the family's UI layer (theme.css, theme.py, components.py, format.py),
                     verdict.py (the Read card's content), charts.py, tabs/ (one per page)
-tests/              165 offline tests
+tests/              174 offline tests
 ```
 
 ## Known Limits
