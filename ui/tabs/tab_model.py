@@ -17,6 +17,7 @@ from ui import charts
 from ui import format as fmt
 from ui.components import render_chart_panel, render_kpi_strip, render_note, render_section_header
 from ui.tabs.tab_method import section
+from ui.verdict import closing_time
 
 
 def quality_cards(a) -> list[dict]:
@@ -36,8 +37,8 @@ def quality_cards(a) -> list[dict]:
          "tooltip": "R² against a flat average, which any slow-moving series beats."},
         {"label": "Model Spread", "value": f"{s['model_spread']:.2f}", "color_class": "info",
          "subtext": f"between the four models today · usually {m['avg_model_spread']:.2f}"},
-        {"label": "Gap Half-Life", "value": f"{s['ou_half_life']:.0f} sessions", "color_class": "neutral",
-         "subtext": f"past year · {s['ou_half_life_full']:.0f} over the full history"},
+        {"label": "Gap Half-Life", "value": f"{closing_time(s['ou_half_life'])} sessions", "color_class": "neutral",
+         "subtext": f"past year · {closing_time(s['ou_half_life_full'])} over the full history"},
     ]
 
 
@@ -71,7 +72,7 @@ def gap_rows(a) -> list[tuple[str, str, str]]:
     return [
         ("Does it settle back?", settles, f"ADF p {fmt.pvalue(adf)} · KPSS p {fmt.pvalue(kpss)}"),
         ("Do its moves reverse?", reverses, f"Hurst {hurst:.2f}"),
-        ("Is its speed steady?", stable, f"Half-life {a.signal['ou_half_life']:.0f} vs {a.signal['ou_half_life_full']:.0f}"),
+        ("Is its speed steady?", stable, f"Half-life {closing_time(a.signal['ou_half_life'])} vs {closing_time(a.signal['ou_half_life_full'])}"),
         ("What closes it?", closing_words(who_closes(a.signal), name),
          f"{HEADLINE_HORIZON} sessions · {name} {fmt.signed(target * 100, 0)}% · fair value {fmt.signed(fair * 100, 0)}%"
          if np.isfinite(target) else ""),

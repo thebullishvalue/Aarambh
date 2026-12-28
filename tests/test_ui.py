@@ -158,6 +158,14 @@ def test_a_date_in_the_future_is_left_out_and_named():
     assert "05/01/2099" in _notices(df)["A date in the future"]["body"]
 
 
+def test_a_mistyped_index_close_is_named_and_nothing_else_is_blamed():
+    df = _frame()
+    df.loc[300, "NIFTY"] /= 10
+    n = _notices(df)
+    assert "NIFTY 50 on" in n["A benchmark value out of line"]["body"]
+    assert "A value out of line" not in n and "Rescaled history" not in n
+
+
 def test_a_mistyped_value_is_told_from_a_change_of_definition():
     df = _frame()
     df.loc[:200, "PE"] *= 1.3
@@ -168,6 +176,15 @@ def test_a_mistyped_value_is_told_from_a_change_of_definition():
     df = _frame()
     df.loc[df.index[-1], "PE"] *= 1.4
     assert _notices(df)["Rescaled history"]["kind"] == "warning"
+
+
+def test_a_half_life_beyond_its_window_is_not_given_as_a_time():
+    a = _analysis()
+    a.signal["ou_half_life"] = 692.8
+    said = " ".join(tab_engine.reading(a)) + str(tab_model.quality_cards(a)) + str(tab_model.gap_rows(a))
+    assert "693" not in said and "no measurable tendency" in said and "over 252 sessions" in said
+    a.signal["ou_half_life"] = 9.2
+    assert "**9 sessions**" in " ".join(tab_engine.reading(a))
 
 
 def test_a_long_weekend_is_not_older_data():

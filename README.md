@@ -6,7 +6,7 @@
 
 Fair Value · Gap · Conviction · Track Record
 
-[![Version](https://img.shields.io/badge/version-4.6.1-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
+[![Version](https://img.shields.io/badge/version-4.6.2-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
 
 </div>
 
@@ -29,22 +29,22 @@ Measured on the source sheet, 5,074 trading days from 8 Jun 2006 to 28 Dec 2026,
 
 | Horizon | Signal | Excess | p | Adjusted p | Episodes |
 |---|---|---|---|---|---|
-| 5 days | BUY | +0.31% | 0.136 | 0.54 | 33 |
-| 5 days | SELL | −0.22% | 0.273 | 0.82 | 37 |
-| 10 days | BUY | +0.74% | 0.049 | 0.24 | 32 |
-| 10 days | SELL | −0.39% | 0.302 | 0.82 | 37 |
-| 20 days | BUY | +1.59% | 0.025 | 0.15 | 28 |
-| 20 days | SELL | −0.15% | 0.803 | 0.82 | 31 |
+| 5 days | BUY | +0.30% | 0.132 | 0.53 | 34 |
+| 5 days | SELL | −0.21% | 0.291 | 0.87 | 37 |
+| 10 days | BUY | +0.78% | 0.036 | 0.18 | 33 |
+| 10 days | SELL | −0.39% | 0.294 | 0.87 | 37 |
+| 20 days | BUY | +1.61% | 0.022 | 0.13 | 29 |
+| 20 days | SELL | −0.11% | 0.850 | 0.87 | 31 |
 
-**1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four five-year sub-periods, but only the last of those (2022 to 2026, p = 0.03, seven episodes) stands out alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
+**1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four five-year sub-periods, but only the last of those (2022 to 2026, p = 0.03, eight episodes) stands out alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
 
-**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.39%. The difference from the full model is +0.20 points (p = 0.74). The app shows this *simple rule* beside the model, on the Record page, so the comparison stays visible.
+**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.39%. The difference from the full model is +0.23 points (p = 0.71). The app shows this *simple rule* beside the model, on the Record page, so the comparison stays visible.
 
 **3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.2).
 
-**4. A gap closes, but not always by PE moving.** Over 20 sessions fair value has covered about 46% of a gap by moving to meet PE, and PE about 5% by moving to fair value. The average hides how much that moves: over four equal parts of the history PE's share was 28%, 11%, −16% and 42%, and it led only in the first, 2006 to 2011. So "cheap" does not say which of the two will move. The Model page shows this for whatever is being analysed.
+**4. A gap closes, but not always by PE moving.** Over 20 sessions fair value has covered about 46% of a gap by moving to meet PE, and PE about 5% by moving to fair value. The average hides how much that moves: over four equal parts of the history PE's share was 28%, 11%, −16% and 43%, and it led only in the first, 2006 to 2011. So "cheap" does not say which of the two will move. The Model page shows this for whatever is being analysed.
 
-**5. PB and DY are a choice, not a finding.** They share the index price with PE, so with them in, the gap mostly compares earnings with book value and dividends. Without them it compares PE with yields and breadth. 20-day BUY excess is +1.59% with and +0.79% without; the difference is not significant (p = 0.22). They stay in the defaults because the source sheet selects them.
+**5. PB and DY are a choice, not a finding.** They share the index price with PE, so with them in, the gap mostly compares earnings with book value and dividends. Without them it compares PE with yields and breadth. 20-day BUY excess is +1.61% with and +0.82% without; the difference is not significant (p = 0.23). They stay in the defaults because the source sheet selects them.
 
 Thresholds, lookbacks and predictors were chosen with this history in view, so even these figures lean optimistic. Tuning settings to improve the table would make it worse, not better.
 
@@ -87,7 +87,7 @@ Any table with numeric columns works. The default layout:
 |---|---|
 | `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept; a row dated in the future is left out. |
 | `NIFTY50_PE` | Target. A row without one is left out. |
-| `NIFTY` | Benchmark, for measuring returns |
+| `NIFTY` | Benchmark, for measuring returns. A close that leaps over 20% and straight back is taken for a typo and bridged. |
 | `AD_RATIO`, `REL_AD_RATIO`, `REL_BREADTH`, `COUNT` | Predictors: market breadth |
 | `IN02Y`, `IN10Y`, `IN30Y`, `INIRYY`, `REPO` | Predictors: Indian rates and inflation |
 | `US02Y`, `US10Y`, `US30Y` | Predictors: US rates |
@@ -150,7 +150,7 @@ One function, `classify_conviction`, sets these for the signal, the regimes and 
 
 ### How signals are tested
 
-Signals come in runs lasting weeks, so 775 BUY days are only about 30 separate events. The app slides the whole signal history along the return history through every offset. Each offset is a placebo with the same number and clustering of signals but no information, and *p* is the share of placebos that did at least as well. *Adjusted p* applies Holm's correction across the six tests. On simulated data with no edge, the adjusted table raised a false alarm in 3.5% to 7% of histories, close to the intended 5%.
+Signals come in runs lasting weeks, so 781 BUY days are only about 30 separate events. The app slides the whole signal history along the return history through every offset. Each offset is a placebo with the same number and clustering of signals but no information, and *p* is the share of placebos that did at least as well. *Adjusted p* applies Holm's correction across the six tests. On simulated data with no edge, the adjusted table raised a false alarm in 3.5% to 7% of histories, close to the intended 5%.
 
 ### Changes in how PE and PB are calculated
 
@@ -171,7 +171,7 @@ aarambh/            the engine, no UI: engine (model, signals, statistics), data
                     jobs (one shared background run per configuration)
 ui/                 the family's UI layer (theme.css, theme.py, components.py, format.py),
                     verdict.py (the Read card's content), charts.py, tabs/ (one per page)
-tests/              174 offline tests
+tests/              178 offline tests
 ```
 
 ## Known Limits
@@ -179,6 +179,7 @@ tests/              174 offline tests
 - **No demonstrated edge**, and no advantage over a one-line rule. If Aarambh is to be more than a gauge, this is what has to change, and it needs testing on data not used to design it.
 - **One market, one history.** About 30 independent BUY episodes in 20 years can only reveal a large effect.
 - **No trading costs** in the track record.
+- **The latest reading is provisional until the day's yields are in.** Yesterday's stand in for them. Filling them in moves fair value by about 0.1 on average and by more than 0.4 on one day in twenty; it changed the signal on 5 of 692 days tested.
 - **Lookbacks overlap.** The five lookbacks share data, so five agreeing is much less than five independent confirmations.
 - **Definition breaks need a benchmark.** Without one selected, the 2021 PE change is not corrected.
 - **Results are held in memory**, so a server restart recomputes them.

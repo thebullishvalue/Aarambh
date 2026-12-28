@@ -460,6 +460,21 @@ class TestEngineEndToEnd:
         cols = [c for c in shorter.columns if not c.startswith("Fwd")]
         pd.testing.assert_frame_equal(shorter[cols], fitted.ts_data[cols].iloc[:743])
 
+    def test_elasticnet_is_solved_not_abandoned(self):
+        """Its coefficients must satisfy the optimality conditions of the objective it claims to minimise."""
+        rng = np.random.default_rng(17)
+        base = np.cumsum(rng.standard_normal((500, 3)) * 0.1, axis=0)
+        Z = np.column_stack([base, base + rng.standard_normal((500, 3)) * 0.02])      # near-twins, as yields are
+        Z = (Z - Z.mean(axis=0)) / Z.std(axis=0)
+        y = 20 + Z @ np.array([3.0, -2, 1, 0, 2, 0]) + rng.standard_normal(500) * 0.3
+        w = 0.5 ** (np.arange(499, -1, -1) / 252)
+        coefs, intercepts = core.FairValueEngine._fit_ensemble(Z, y, w)
+        row = core.ENSEMBLE_MEMBERS.index("elasticnet")
+        from sklearn.linear_model import ElasticNetCV
+        exact = ElasticNetCV(l1_ratio=[0.5, 0.9, 1.0], n_alphas=10, cv=2, max_iter=200_000, tol=1e-10).fit(
+            Z, y, sample_weight=w)
+        np.testing.assert_allclose(Z @ coefs[row] + intercepts[row], exact.predict(Z), atol=0.01)
+
     def test_late_starting_predictor_joins_without_backfill(self, synthetic_panel):
         """A series that starts mid-sample cannot influence anything before it starts."""
         late = synthetic_panel.assign(LATE=np.nan)
@@ -686,6 +701,23 @@ class TestCleaning:
         adjusted, breaks = data.splice_definition_breaks(broken, price)
         assert breaks == [1000, 1001, 2000]
         np.testing.assert_allclose(adjusted, pe * 0.82, rtol=0.01)
+
+    def test_a_mistyped_index_close_is_bridged(self):
+        rng = np.random.default_rng(16)
+        price = 20000 * np.exp(np.cumsum(rng.standard_normal(600) * 0.01))
+        for typed in (0.1, 10, 1.3, 0.75):
+            bad = price.copy()
+            bad[300] *= typed
+            fixed, rows = data.bridge_spikes(bad)
+            assert rows == [300] and fixed[300] == price[299]
+        crash = price.copy()
+        crash[300:] *= 0.7                       # a fall that stays is a fall
+        assert data.bridge_spikes(crash)[1] == [] and data.bridge_spikes(price)[1] == []
+        assert data.bridge_spikes(np.full(5, np.nan))[1] == []
+        df = pd.DataFrame({"PE": price / 1000, "NIFTY": price, "Y": rng.standard_normal(600)})
+        df.loc[300, "NIFTY"] /= 10
+        p = analysis.prepare(df, analysis.Config("PE", None, "NIFTY", ("Y",)))
+        assert p.spikes == [300] and p.breaks == {} and p.y[300] == price[300] / 1000
 
     def test_dates_with_a_time_zone_and_from_the_future(self):
         zoned = data.parse_dates(pd.Series(["2024-01-01T00:00:00+05:30", "2024-01-02T00:00:00+05:30"]))

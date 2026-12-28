@@ -12,6 +12,7 @@ import pandas as pd
 from .engine import DEFINITION_BREAK_LIMIT, DEFINITION_BREAK_SIGMAS, MIN_DATA_POINTS
 
 FETCH_TIMEOUT_SECONDS = 30
+SPIKE_LIMIT = 0.20      # NIFTY has not moved this far in a day; a slip of a digit does
 
 
 def _fetch_csv(url: str) -> pd.DataFrame:
@@ -180,6 +181,32 @@ def clean_data(
         others = [c for c in numeric_cols if c != target]
         data[others] = data[others].ffill()
     return data.dropna(subset=[target]).reset_index(drop=True)
+
+
+def bridge_spikes(benchmark: np.ndarray, limit: float = SPIKE_LIMIT) -> tuple[np.ndarray, list[int]]:
+    """A price that leaps away and straight back is a typing slip: the previous close stands in for it.
+
+    Every return is measured on the benchmark, and every ratio is judged against it. One index
+    close typed ten times too small moved the record's p-value from 0.025 to 0.015, and had PE
+    rescaled to match it. The largest true reversal in NIFTY since 2006 is 6%.
+
+    Returns:
+        (benchmark, rows replaced).
+    """
+    price = np.asarray(benchmark, dtype=np.float64).copy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        move = np.diff(np.log(price))
+    usual = move[np.isfinite(move)]
+    if not usual.size:
+        return price, []
+    limit = max(limit, DEFINITION_BREAK_SIGMAS * 1.4826 * float(np.median(np.abs(usual - np.median(usual)))))
+    out, back = move[:-1], move[1:]
+    with np.errstate(invalid="ignore"):
+        slip = (np.abs(out) > limit) & (np.abs(back) > limit) & (np.abs(out + back) < limit / 2)
+    rows = [int(i) + 1 for i in np.flatnonzero(slip)]
+    for i in rows:
+        price[i] = price[i - 1]
+    return price, rows
 
 
 def splice_definition_breaks(

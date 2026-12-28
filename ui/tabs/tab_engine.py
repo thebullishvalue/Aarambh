@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from aarambh.analysis import HEADLINE_HORIZON, distance_to, lookbacks, who_closes
-from aarambh.engine import CONVICTION_WEAK
+from aarambh.engine import CONVICTION_WEAK, OU_WINDOW
 from config import friendly
 from ui import charts
 from ui import format as fmt
@@ -31,7 +31,7 @@ from ui.components import (
     render_section_header,
     render_table_panel,
 )
-from ui.verdict import build_read, gap_phrase, record_sentence
+from ui.verdict import build_read, closing_time, gap_phrase, record_sentence
 
 SIGNAL_TONE = {"BUY": "success", "HOLD": "neutral", "SELL": "danger"}
 
@@ -96,7 +96,8 @@ def reading(a) -> list[str]:
         f"{len(a.config.features)} predictors imply today.",
         f"Against its own last 5 to 100 sessions, {found}. Smoothed over about two weeks, that gives a conviction of "
         f"**{fmt.signed(s['conviction_score'], 0)}** on a scale from −100 (cheap) to +100 (expensive).{moved}",
-        f"Over the past year a gap has taken about **{s['ou_half_life']:.0f} sessions** to close by half. {how}"
+        (f"Over the past year a gap has taken about **{closing_time(s['ou_half_life'])} sessions** to close by half. {how}"
+         if s["ou_half_life"] <= OU_WINDOW else "Over the past year gaps have shown no measurable tendency to close. ")
         + record_sentence(a),
     ]
 

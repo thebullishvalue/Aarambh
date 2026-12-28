@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .data import clean_data, future_dated, parse_dates, splice_definition_breaks
+from .data import bridge_spikes, clean_data, future_dated, parse_dates, splice_definition_breaks
 from .engine import (
     CONVICTION_WEAK,
     FORWARD_HORIZONS,
@@ -61,6 +61,7 @@ class Prepared:
     breaks: dict[str, list[int]]          # column -> rows where its definition changed
     duplicates: list[str]                 # date labels that repeat an earlier row
     duplicate_rows: int
+    spikes: list[int] = field(default_factory=list)          # rows where the benchmark was a typing slip
     future: list[str] = field(default_factory=list)          # date labels after today, left out
     stale: dict[str, int] = field(default_factory=dict)      # predictor -> sessions its last value is carried over
 
@@ -129,6 +130,9 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
         labels = df.loc[repeated, config.date].astype(str).unique().tolist()
 
     benchmark = data[config.benchmark].to_numpy(dtype=float) if config.benchmark else None
+    spikes: list[int] = []
+    if benchmark is not None:
+        benchmark, spikes = bridge_spikes(benchmark)
     breaks: dict[str, list[int]] = {}
     for name in (config.target, *features):           # PB and PE are price-linked alike, and NSE has redefined both
         data[name], rows_at = splice_definition_breaks(data[name].to_numpy(dtype=float), benchmark)
@@ -142,7 +146,7 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
         dates=pd.to_datetime(data[config.date]) if config.date else pd.Series(np.arange(len(data))),
         X=data[features].to_numpy(dtype=float), y=data[config.target].to_numpy(dtype=float), benchmark=benchmark,
         breaks=breaks, duplicates=labels, duplicate_rows=rows,
-        future=future, stale={f: k for f, k in carried.items() if k > STALE_PREDICTOR_ROWS},
+        spikes=spikes, future=future, stale={f: k for f, k in carried.items() if k > STALE_PREDICTOR_ROWS},
     )
 
 

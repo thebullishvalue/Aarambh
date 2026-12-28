@@ -56,7 +56,7 @@ for attempt in boot.attempts():
         from ui.tabs import tab_data, tab_engine, tab_lookbacks, tab_method, tab_model, tab_record
         from ui.tabs.tab_landing import render_landing_page
         from ui.theme import inject_css, one_stays, keep_columns, keep_view, kept_appearance, kept_columns, progress_bar
-        from ui.verdict import record_word
+        from ui.verdict import closing_time, record_word
 
 PAGE_ICON = (  # Tattva's exact tab icon (its cobalt ring-and-line mark), the same bytes as every member's, so the
                # family's tabs match
@@ -165,7 +165,7 @@ def _engine_job(prepared):
             "Signal": f"{s['signal']} · conviction {s['conviction_score']:+.0f}",
             "Fair value": f"{s['fair_value']:,.2f} against {s['actual']:,.2f}",
             "Typical miss": f"{engine.get_model_stats()['mae_oos']:.2f}",
-            "Half-life": f"{s['ou_half_life']:.0f} sessions",
+            "Half-life": f"{closing_time(s['ou_half_life'])} sessions",
             "Engine time": f"{time.time() - started:.1f}s"})
         console.end_run()
         return engine
@@ -247,6 +247,10 @@ def notices_for(a: Analysis, today: dt.date) -> list[dict]:
             f"{html.escape(friendly(c))} on " + ", ".join(fmt.when(p.dates.iloc[i]) if a.dated else f"row {i}" for i in rows)
             for c, rows in found.items())
 
+    if p.spikes:
+        out.append({"kind": "warning", "title": "A benchmark value out of line",
+                    "body": f"{places({a.config.benchmark: p.spikes})} leapt away and back the next session, as a typo does. "
+                            f"The close before it is used in its place. Check the sheet."})
     if typos:
         out.append({"kind": "warning", "title": "A value out of line",
                     "body": f"{places(typos)} jumped away from the benchmark and back the next session, as a typo does. It "

@@ -42,6 +42,10 @@ REFIT_INTERVAL = 5
 RIDGE_ALPHAS = (0.01, 0.1, 1.0, 10.0, 100.0)
 HUBER_EPSILON = 1.35
 HUBER_MAX_ITER = 500
+# Tight enough that a tighter one changes nothing. At 1e-2 the fit stopped early, and a
+# single fair value was up to 0.8 PE points away from the model it is said to come from.
+ELASTICNET_TOL = 1e-6
+ELASTICNET_MAX_ITER = 20_000
 DECAY_HALF_LIFE = 252.0  # training rows lose half their weight every ~1 year
 ENSEMBLE_MEMBERS = ("ridge", "huber", "elasticnet", "pca_wls")
 WEIGHT_WINDOW = 60       # trailing out-of-sample rows used to weight members
@@ -96,7 +100,7 @@ Z_SCALE_MIN_PERIODS = 60
 # price, so the gap mostly measures earnings against book value and dividends;
 # without them it measures PE against yields and breadth. Neither has a proven
 # edge, and the difference between them is not statistically distinguishable
-# (20-day BUY excess +1.59% vs +0.79%, p = 0.22). It is a choice of question.
+# (20-day BUY excess +1.61% vs +0.82%, p = 0.23). It is a choice of question.
 DEFAULT_PREDICTORS = (
     "AD_RATIO", "COUNT", "REL_AD_RATIO", "REL_BREADTH",
     "IN10Y", "IN02Y", "IN30Y", "INIRYY", "REPO",
@@ -841,7 +845,7 @@ class FairValueEngine:
         def elasticnet():
             # Cyclic coordinate descent: "random" selection made results differ per run.
             m = ElasticNetCV(l1_ratio=[0.5, 0.9, 1.0], n_alphas=10, cv=2,
-                             max_iter=2000, tol=1e-2, selection="cyclic")
+                             max_iter=ELASTICNET_MAX_ITER, tol=ELASTICNET_TOL, selection="cyclic")
             m.fit(Z, y, sample_weight=weights)
             return m.coef_, m.intercept_
 

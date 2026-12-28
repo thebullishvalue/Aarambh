@@ -128,7 +128,7 @@ def render_landing_page() -> None:
             {"label": "Target", "value": "Any ratio",
              "subtext": "The NIFTY 50 PE by default. Signals are scored on the index's returns, not on the ratio"},
             {"label": "History", "value": f"{MIN_DATA_POINTS}+ rows",
-             "subtext": "All of it is used. Each reading uses only what was known on its own date"},
+             "subtext": "All of it is used. Each reading uses only that session's values and earlier ones"},
         ],
         max_cols=4,
         key="landing-scope",

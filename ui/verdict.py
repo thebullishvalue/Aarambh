@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from aarambh.analysis import distance_to, lookbacks, reliable_signals, side_verdict
-from aarambh.engine import CONVICTION_WEAK, DIVERGENCE_RECENT_ROWS, FORWARD_HORIZONS, Z_THRESHOLD
+from aarambh.engine import CONVICTION_WEAK, DIVERGENCE_RECENT_ROWS, FORWARD_HORIZONS, OU_WINDOW, Z_THRESHOLD
 from config import friendly
 from ui import format as fmt
 
@@ -55,6 +55,12 @@ def record_word(a) -> str:
         return "Reliable"
     verdicts = {side_verdict(a.performance, side)[0] for side in ("buy", "sell")}
     return "Contrary" if "CONTRARY" in verdicts else "Too few" if verdicts == {"TOO FEW"} else "Unproven"
+
+
+def closing_time(half_life: float) -> str:
+    """A half-life as a reader can use it. Longer than the year it is measured on, it is the ceiling of the
+    estimate, not a time: "693 sessions" meant that no closing could be seen."""
+    return f"over {OU_WINDOW}" if half_life > OU_WINDOW else f"{half_life:.0f}"
 
 
 def rival(a) -> str:

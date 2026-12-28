@@ -13,6 +13,22 @@ _Nothing yet._
 
 ---
 
+## [4.6.2] - 2026-12-28 — A third pass
+### Fixed
+- **ElasticNet, one of the four models, is now solved to the end.** It stopped early, and on some days fair value was up to 0.8 PE points
+  away from what the model as described gives. The average change is 0.01; 49 signal days in 20 years differ, and today's fair value
+  is the same. A tighter setting still changes nothing further.
+- **A mistyped index close is bridged and named.** Every return is measured on the index, so one close typed ten times too small moved the
+  record's p-value from 0.025 to 0.015, and PE and PB were rescaled to match the slip. A 20% leap that reverses the next session is
+  now replaced by the close before it.
+- **"About 693 sessions to close by half" is no longer said.** That was the ceiling of the estimate: no closing could be seen in the past
+  year, and the page now says that.
+### Changed
+- The README says how far the latest reading can still move once the day's yields are in.
+- The README's evidence is measured again: BUY over 20 sessions +1.61 points, adjusted p 0.13. Still no reliable signal.
+
+---
+
 ## [4.6.1] - 2026-12-28 — A second pass
 ### Fixed
 - **What closes a gap was put too strongly in 4.6.0.** "Mostly fair value" is true of the average since 2006, but PE's share
