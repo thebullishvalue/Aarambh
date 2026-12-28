@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import io
 import re
+import urllib.request
 
 import numpy as np
 import pandas as pd
 
-from .engine import DEFINITION_BREAK_LIMIT, MIN_DATA_POINTS
+from .engine import DEFINITION_BREAK_LIMIT, DEFINITION_BREAK_SIGMAS, MIN_DATA_POINTS
+
+FETCH_TIMEOUT_SECONDS = 30
+
+
+def _fetch_csv(url: str) -> pd.DataFrame:
+    """The table at ``url``. Gives up on a silent server, and says so when Google answers with a sign-in
+    page: read as a table, that page failed later with a message about something else."""
+    with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as response:
+        body = response.read()
+    if body.lstrip()[:1] == b"<":
+        raise ValueError("Google answered with a web page, not the sheet. Share it with anyone who has the link.")
+    return pd.read_csv(io.BytesIO(body))
 
 
 def load_google_sheet(sheet_url: str) -> tuple[pd.DataFrame | None, str | None]:
@@ -20,9 +34,9 @@ def load_google_sheet(sheet_url: str) -> tuple[pd.DataFrame | None, str | None]:
     allowlist; it is the fallback rather than the default because it applies
     Google's own type coercion to the response.
     """
-    sheet_id_match = re.search(r"/d/([a-zA-Z0-9-_]+)", sheet_url)
+    sheet_id_match = re.search(r"/d/(?!e/)([a-zA-Z0-9-_]+)", sheet_url)     # /d/e/… is a "publish to web" link
     if not sheet_id_match:
-        return None, "Invalid Google Sheets URL — could not extract sheet ID."
+        return None, "This is not a link to a Google Sheet. Copy it from the address bar, or from Share → Copy link."
 
     sheet_id = sheet_id_match.group(1)
     gid_match = re.search(r"gid=(\d+)", sheet_url)
@@ -36,14 +50,14 @@ def load_google_sheet(sheet_url: str) -> tuple[pd.DataFrame | None, str | None]:
     errors = []
     for url in endpoints:
         try:
-            df = pd.read_csv(url)
+            df = _fetch_csv(url)
             if not df.empty:
                 return coerce_numeric_text(df), None
             errors.append("empty response")
         except Exception as e:  # network, auth, parse
             errors.append(str(e))
 
-    return None, " | ".join(errors)
+    return None, " | ".join(dict.fromkeys(errors))
 
 
 # Candidate formats for text date columns. Order is the tie-break when several
@@ -117,6 +131,7 @@ def clean_data(
     target: str,
     features: list[str],
     date_col: str | None = None,
+    fill: bool = True,
 ) -> pd.DataFrame:
     """Select, coerce, and clean numeric columns; optionally parse dates.
 
@@ -126,6 +141,8 @@ def clean_data(
 
     Gaps are filled forwards only. A series that starts late keeps its leading
     NaNs: filling them backwards would hand the model values from years ahead.
+    The target is never filled: a row without one is dropped, because yesterday's
+    value repeated is an observation nobody made. ``fill=False`` leaves every gap.
     """
     features = [f for f in features if f != target]
     cols = [target] + features
@@ -146,8 +163,11 @@ def clean_data(
     numeric_cols = [c for c in valid_cols if c != date_col]
     data[numeric_cols] = (
         data[numeric_cols].apply(pd.to_numeric, errors="coerce")
-        .replace([np.inf, -np.inf], np.nan).ffill()
+        .replace([np.inf, -np.inf], np.nan)
     )
+    if fill:
+        others = [c for c in numeric_cols if c != target]
+        data[others] = data[others].ffill()
     return data.dropna(subset=[target]).reset_index(drop=True)
 
 
@@ -158,14 +178,19 @@ def splice_definition_breaks(
 
     Works like a stock-split adjustment: rows before the break are multiplied by a
     constant, so the latest definition is the reference and past signals, which are
-    scale-free, are unaffected. Applies only when the target moves with the
-    benchmark day to day (as a PE does); otherwise jumps are ordinary behaviour.
+    scale-free, are unaffected. Applies only when the series is price-linked, as a PE
+    or a PB is: it moves with the benchmark, and so closely that a jump of ``limit`` is
+    at least DEFINITION_BREAK_SIGMAS of its usual daily distance from it. Correlation
+    alone is not enough: market breadth moves with the index too, and its ordinary
+    days were rescaled into nonsense.
+
+    ``target`` may be a predictor, and may start late (leading NaN).
 
     Returns:
         (adjusted target, break rows).
     """
     y = np.asarray(target, dtype=np.float64)
-    if benchmark is None or len(y) < MIN_DATA_POINTS or not (y > 0).all():
+    if benchmark is None or len(y) < MIN_DATA_POINTS or not (y[np.isfinite(y)] > 0).all():
         return y, []
     price = np.asarray(benchmark, dtype=np.float64)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -177,6 +202,9 @@ def splice_definition_breaks(
         return y, []
 
     gap = np.where(ok, dy - dp, 0.0)
+    usual = 1.4826 * np.median(np.abs(gap[ok] - np.median(gap[ok])))      # robust: the breaks do not widen it
+    if usual * DEFINITION_BREAK_SIGMAS > limit:
+        return y, []
     breaks = np.flatnonzero(np.abs(gap) > limit)
     adjusted = y.copy()
     for i in breaks:

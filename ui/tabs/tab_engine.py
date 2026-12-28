@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from aarambh.analysis import HEADLINE_HORIZON, distance_to, lookbacks
+from aarambh.analysis import HEADLINE_HORIZON, distance_to, lookbacks, who_closes
 from aarambh.engine import CONVICTION_WEAK
 from config import friendly
 from ui import charts
@@ -87,12 +87,14 @@ def reading(a) -> list[str]:
              if cheap or dear else f"**none of the {n}** lookbacks finds the gap unusual")
     past = a.ts["ConvictionBounded"].iloc[-11] if len(a.ts) > 10 else np.nan
     moved = "" if not np.isfinite(past) else f" Two weeks ago it was {fmt.signed(past, 0)}."
+    how = {"fair": f"Over the full history it was mostly fair value that moved to meet {name}, not the other way round. ",
+           "target": f"Over the full history it was mostly {name} that moved back. "}.get(who_closes(s["target_closes"], s["fair_closes"]), "")
     return [
         f"{name} is **{s['actual']:,.2f}**, {gap_phrase(a)} the **{s['fair_value']:,.2f}** its "
         f"{len(a.config.features)} predictors imply today.",
         f"Against its own last 5 to 100 sessions, {found}. Smoothed over about two weeks, that gives a conviction of "
         f"**{fmt.signed(s['conviction_score'], 0)}** on a scale from −100 (cheap) to +100 (expensive).{moved}",
-        f"Over the past year a gap has taken about **{s['ou_half_life']:.0f} sessions** to close by half. "
+        f"Over the past year a gap has taken about **{s['ou_half_life']:.0f} sessions** to close by half. {how}"
         + record_sentence(a),
     ]
 

@@ -5,9 +5,11 @@ its test harness and count engine runs.
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import threading
+import urllib.request
 
 import numpy as np
 import pandas as pd
@@ -48,16 +50,15 @@ def _sheet() -> pd.DataFrame:
 def app(monkeypatch, capsys):
     import streamlit as st
 
-    sheet, real_read = _sheet(), pd.read_csv
+    sheet = _sheet().to_csv(index=False).encode()
     fetches = []
 
-    def read_csv(source, *args, **kwargs):
-        if str(source).startswith("https://docs.google.com"):
-            fetches.append(source)
-            return sheet.copy()
-        return real_read(source, *args, **kwargs)
+    def urlopen(url, timeout=None):
+        assert url.startswith("https://docs.google.com") and timeout
+        fetches.append(url)
+        return io.BytesIO(sheet)
 
-    monkeypatch.setattr(pd, "read_csv", read_csv)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     monkeypatch.setenv("GOOGLE_SHEET_URL", SHEET)
     st.cache_data.clear()
     st.cache_resource.clear()
@@ -154,21 +155,21 @@ def test_failed_refresh_keeps_the_last_good_data(app, monkeypatch):
     def down(*_args, **_kwargs):
         raise OSError("sheet <b>offline</b>")
 
-    monkeypatch.setattr(pd, "read_csv", down)
+    monkeypatch.setattr(urllib.request, "urlopen", down)
     assert app.click("Refresh data") == 0
     assert "Refresh failed" in app.page() and "hero-card" in app.page() and "<b>offline" not in app.page()
 
 
 def test_failed_first_fetch_is_explained_and_not_cached(app, monkeypatch):
-    working = pd.read_csv
+    working = urllib.request.urlopen
 
     def down(*_args, **_kwargs):
         raise OSError("offline")
 
-    monkeypatch.setattr(pd, "read_csv", down)
+    monkeypatch.setattr(urllib.request, "urlopen", down)
     assert app.click("Run analysis") == 0
     assert "could not be read" in app.page()
-    monkeypatch.setattr(pd, "read_csv", working)
+    monkeypatch.setattr(urllib.request, "urlopen", working)
     assert app.click("Run analysis") == 1, "the failure must not be remembered"
 
 

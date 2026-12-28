@@ -212,11 +212,14 @@ def window_view(a: Analysis, tf: str) -> pd.DataFrame:
 
 
 def tape_frame(df: pd.DataFrame, config: Config) -> pd.DataFrame:
-    """The tape: the series worth watching daily, from the sheet the run was made on."""
+    """The tape: the series worth watching daily, from the sheet the run was made on. Each shows its own last
+    two values: with a blank last cell filled in, a series not published yet read as "0.00%", unchanged."""
     columns = [c for c in TAPE if c in df.columns and pd.api.types.is_numeric_dtype(df[c])]
     if not columns:
         return pd.DataFrame()
-    return clean_data(df, columns[0], columns[1:], config.date)[columns].tail(2).rename(columns=TAPE)
+    data = clean_data(df, columns[0], columns[1:], config.date, fill=False)
+    last_two = {TAPE[c]: data[c].dropna().tail(2).tolist() for c in columns}
+    return pd.DataFrame({name: values for name, values in last_two.items() if len(values) == 2})
 
 
 def notices_for(a: Analysis, today: dt.date) -> list[dict]:
@@ -225,6 +228,10 @@ def notices_for(a: Analysis, today: dt.date) -> list[dict]:
     target = html.escape(friendly(a.config.target))
     if a.dated:
         age = (pd.Timestamp(today) - a.asof.normalize()).days
+        if age < 0:
+            out.append({"kind": "warning", "title": "A date in the future",
+                        "body": f"The sheet's last row is dated {fmt.when(a.asof)}, which has not come yet. Check it for "
+                                f"a typo: every reading on this page is taken from that row."})
         if age > STALE_DATA_DAYS:
             out.append({"kind": "warning", "title": "Older data",
                         "body": f"The sheet's last row is {fmt.when(a.asof)}, {age} days ago. Every reading describes "
@@ -233,10 +240,16 @@ def notices_for(a: Analysis, today: dt.date) -> list[dict]:
         out.append({"kind": "warning", "title": "No benchmark",
                     "body": f"The record measures moves in {target}, not returns. Pick a benchmark in the rail."})
     if p.breaks:
-        where = ", ".join(fmt.when(p.dates.iloc[i]) if a.dated else f"row {i}" for i in p.breaks)
+        jumps = " and ".join(
+            f"{html.escape(friendly(c))} on " + ", ".join(fmt.when(p.dates.iloc[i]) if a.dated else f"row {i}" for i in rows)
+            for c, rows in p.breaks.items())
         out.append({"kind": "info", "title": "Rescaled history",
-                    "body": f"{target} jumped on {where} while the benchmark did not, which points to a change in how it "
-                            f"is calculated. Earlier values are rescaled to the current basis."})
+                    "body": f"A jump the benchmark did not share points to a change in how a ratio is calculated: {jumps}. "
+                            f"Earlier values are rescaled to the current basis."})
+    if p.stale:
+        late = ", ".join(f"{html.escape(friendly(c))} ({k} sessions)" for c, k in p.stale.items())
+        out.append({"kind": "warning", "title": "Predictors not updated",
+                    "body": f"The sheet has no recent value for {late}. Fair value uses the last one it has."})
     if p.duplicate_rows:
         shown = html.escape(", ".join(p.duplicates[:5])) + (" …" if len(p.duplicates) > 5 else "")
         out.append({"kind": "info", "title": f"{p.duplicate_rows} repeated date{'s' * (p.duplicate_rows != 1)}",

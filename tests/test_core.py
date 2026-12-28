@@ -5,6 +5,7 @@ Run with:  pytest tests/ -q
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 
@@ -15,7 +16,7 @@ import pytest
 os.environ["GOOGLE_SHEET_URL"] = ""
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from aarambh import data
+from aarambh import analysis, data
 from aarambh import engine as core
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -236,6 +237,23 @@ class TestSignalEdge:
             on = _persistent_signal(rng, 2000)
             r = core.signal_edge(rng.standard_normal(2000) + strength * on, on, 5)
             assert (abs(r["excess"]) > r["luck_limit"]) == (r["p_value"] < 0.05 / 6)
+
+    def test_the_reach_of_chance_follows_holm(self, monkeypatch):
+        """With one side proven, the other's bar is the one its own verdict is judged by."""
+        rng = np.random.default_rng(14)
+        n = 3000
+        level = np.zeros(n)
+        score = np.where(_persistent_signal(rng, n), -30.0, 0.0)
+        steps = rng.standard_normal(n) * 0.002
+        steps[2:] += 0.004 * (score[:-2] < 0)
+        engine = core.FairValueEngine()
+        price = pd.Series(np.exp(np.cumsum(steps)))
+        engine.ts_data = pd.DataFrame({"ConvictionBounded": score, "SimpleRuleConviction": level, **{
+            f"FwdRet_{h}": (price.shift(-1 - h) / price.shift(-1) - 1) * 100 for h in core.FORWARD_HORIZONS}})
+        rows = [r[s] for r in engine.get_signal_performance().values() for s in ("buy", "sell") if r[s]["count"]]
+        assert any(r["p_adjusted"] < 0.05 for r in rows)
+        for r in rows:
+            assert (abs(r["excess"]) > r["luck_limit"]) == (r["p_adjusted"] < 0.05)
 
     def test_episodes_group_nearby_days_by_side(self):
         score = np.zeros(200)
@@ -612,10 +630,16 @@ class TestBenchmarkPerformance:
 
 class TestCleaning:
     def test_gaps_fill_forwards_only(self):
-        df = pd.DataFrame({"PE": [1.0, np.nan, 3.0, 4.0], "Y": [np.nan, np.nan, 7.0, np.nan]})
+        df = pd.DataFrame({"PE": [1.0, 2.0, 3.0, 4.0], "Y": [np.nan, np.nan, 7.0, np.nan]})
         out = data.clean_data(df, "PE", ["Y"])
-        assert out["PE"].tolist() == [1.0, 1.0, 3.0, 4.0]
+        assert out["PE"].tolist() == [1.0, 2.0, 3.0, 4.0]
         assert out["Y"].isna().tolist() == [True, True, False, False]
+
+    def test_a_row_without_a_target_is_dropped_not_invented(self):
+        df = pd.DataFrame({"PE": [20.0, np.nan, 22.0, np.nan], "Y": [1.0, 5.0, np.nan, 9.0]})
+        out = data.clean_data(df, "PE", ["Y"])
+        assert out["PE"].tolist() == [20.0, 22.0]
+        assert out["Y"].tolist() == [1.0, 5.0], "a predictor still carries what the dropped row said"
 
     def test_percent_and_thousands_text_becomes_numeric(self):
         df = pd.DataFrame({"EY": ["4.86%", "-2.1%", None], "P": ["25,280.4", "1", ""],
@@ -642,3 +666,69 @@ class TestCleaning:
         unrelated = np.exp(rng.standard_normal(400))  # jumps constantly, not a price ratio
         assert data.splice_definition_breaks(unrelated, price)[1] == []
         assert data.splice_definition_breaks(price, None)[1] == []
+
+    def test_a_series_that_only_leans_on_the_index_is_never_rescaled(self):
+        """Market breadth correlates 0.6 with the index, and its ordinary days were spliced 86 times."""
+        rng = np.random.default_rng(10)
+        steps = rng.standard_normal(1000) * 0.01
+        price = 100 * np.exp(np.cumsum(steps))
+        breadth = np.exp(np.cumsum(3 * steps + rng.standard_normal(1000) * 0.03))
+        moves = np.corrcoef(np.diff(np.log(breadth)), steps[1:])[0, 1]
+        assert moves > 0.5 and (np.abs(np.diff(np.log(breadth)) - steps[1:]) > 0.10).any()
+        assert data.splice_definition_breaks(breadth, price)[1] == []
+
+    def test_a_predictor_is_spliced_too_even_one_that_starts_late(self):
+        """NIFTY PB, 29 Sep 2023: 4.43 to 3.46 while the index rose. Fair value fell 3 points with it."""
+        rng = np.random.default_rng(11)
+        price = 20000 * np.exp(np.cumsum(rng.standard_normal(600) * 0.009))
+        true_pb = price / 5000
+        pb = true_pb.copy()
+        pb[:400] *= 1.3
+        pb[:100] = np.nan
+        df = pd.DataFrame({"PE": price / 1000 * np.exp(np.cumsum(rng.standard_normal(600) * 0.001)), "NIFTY": price,
+                           "PB": pb, "Y": 7 + np.cumsum(rng.standard_normal(600) * 0.02)})
+        p = analysis.prepare(df, analysis.Config("PE", None, "NIFTY", ("PB", "Y")))
+        assert p.breaks == {"PB": [400]}
+        assert np.isnan(p.X[:100, 0]).all()
+        np.testing.assert_allclose(p.X[100:, 0], true_pb[100:], rtol=1e-9)
+
+    def test_predictors_that_stopped_are_named(self):
+        rng = np.random.default_rng(12)
+        df = pd.DataFrame(rng.standard_normal((200, 4)) + 10, columns=["PE", "A", "B", "C"])
+        df.loc[191:, "A"] = np.nan
+        df.loc[198:, "B"] = np.nan
+        assert analysis.prepare(df, analysis.Config("PE", None, None, ("A", "B", "C"))).stale == {"A": 9}
+
+
+class TestFetching:
+    LINK = "https://docs.google.com/spreadsheets/d/abc123/edit"
+
+    def _answer(self, monkeypatch, body: bytes):
+        monkeypatch.setattr(data.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(body))
+        return data.load_google_sheet(self.LINK)
+
+    def test_a_sheet(self, monkeypatch):
+        df, error = self._answer(monkeypatch, b"DATE,PE\n01/02/2024,20.5\n")
+        assert error is None and df["PE"].tolist() == [20.5]
+
+    def test_a_sign_in_page_is_not_a_sheet(self, monkeypatch):
+        df, error = self._answer(monkeypatch, b"\n<!DOCTYPE html><html><body>Sign in, please</body></html>")
+        assert df is None and error.count("anyone who has the link") == 1
+
+    def test_a_link_to_something_else(self):
+        for link in ("https://example.com/x", "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ/pubhtml"):
+            assert "not a link to a Google Sheet" in data.load_google_sheet(link)[1]
+
+
+class TestWhoClosesTheGap:
+    def test_each_side_is_told_apart(self):
+        rng = np.random.default_rng(13)
+        anchor = np.cumsum(rng.standard_normal(4000) * 0.05)
+        gap = _ar1(rng, 0.9, 4000)
+        closes = 1 - 0.9 ** 20
+        assert core.gap_closing(anchor + gap, anchor, 20) == pytest.approx((closes, 0), abs=0.12)
+        assert core.gap_closing(anchor, anchor - gap, 20) == pytest.approx((0, closes), abs=0.12)
+
+    def test_too_short_or_no_gap(self):
+        assert np.isnan(core.gap_closing(np.arange(10.0), np.zeros(10), 20)).all()
+        assert np.isnan(core.gap_closing(np.ones(100), np.ones(100), 20)).all()

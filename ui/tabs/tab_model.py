@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from aarambh.analysis import HEADLINE_HORIZON, who_closes
 from config import friendly
 from ui import charts
 from ui import format as fmt
@@ -40,8 +41,20 @@ def quality_cards(a) -> list[dict]:
     ]
 
 
+def closing_words(target: float, fair: float, name: str) -> str:
+    """Which side closes a gap, in words, from the share each covers."""
+    return {
+        "": "Too little history to say.",
+        "neither": "Neither: gaps have not tended to close in that time.",
+        "fair": f"Mostly fair value, which comes to meet {name}. A gap says little about where {name} goes next.",
+        "target": f"Mostly {name}, which moves back towards fair value.",
+        "both": f"Both: {name} and fair value move towards each other.",
+    }[who_closes(target, fair)]
+
+
 def gap_rows(a) -> list[tuple[str, str, str]]:
     """The checks on the gap: the question, what the answer means, and the statistic behind it."""
+    name, target, fair = friendly(a.config.target), a.signal["target_closes"], a.signal["fair_closes"]
     adf, kpss, hurst = a.signal["adf_pvalue"], a.signal["kpss_pvalue"], a.signal["hurst"]
     settles = (
         "Could not be tested: the statistics package is not installed." if not (np.isfinite(adf) and np.isfinite(kpss))
@@ -58,6 +71,9 @@ def gap_rows(a) -> list[tuple[str, str, str]]:
         ("Does it settle back?", settles, f"ADF p {fmt.pvalue(adf)} · KPSS p {fmt.pvalue(kpss)}"),
         ("Do its moves reverse?", reverses, f"Hurst {hurst:.2f}"),
         ("Is its speed steady?", stable, f"Half-life {a.signal['ou_half_life']:.0f} vs {a.signal['ou_half_life_full']:.0f}"),
+        ("What closes it?", closing_words(target, fair, name),
+         f"{HEADLINE_HORIZON} sessions · {name} {fmt.signed(target * 100, 0)}% · fair value {fmt.signed(fair * 100, 0)}%"
+         if np.isfinite(target) else ""),
     ]
 
 
@@ -91,10 +107,10 @@ def render(a) -> None:
     # ── 3 · DETAIL ────────────────────────────────────────────────────────
     render_section_header(
         "Gap Behaviour",
-        "A gap is only worth reading if it closes. Three checks on whether it does.",
+        "A gap is only worth reading if it closes. Four checks on whether it does, and how.",
         icon="crosshair", accent="cyan",
     )
-    section("model-gap", "3 checks · full out-of-sample history", gap_rows(a))
+    section("model-gap", "4 checks · full out-of-sample history", gap_rows(a))
 
     # ── 4 · AHEAD ─────────────────────────────────────────────────────────
     render_section_header(

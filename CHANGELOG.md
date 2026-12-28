@@ -13,6 +13,29 @@ _Nothing yet._
 
 ---
 
+## [4.6.0] - 2026-12-28 — An audit of the whole system
+### Fixed
+- **NSE's change to PB no longer looks like the market moving.** On 29 Sep 2023 PB fell from 4.43 to 3.46 while the index rose. Fair
+  value fell 3 points with it, and conviction read +50 (SELL) for weeks where nothing was unusual. A predictor tied to the index price
+  is now rescaled across such a change, as the target already was. 93 signal days between then and 2026 change.
+- **A series that only leans on the index is never rescaled.** With market breadth as the target, ordinary days counted as changes of
+  definition, and its history was multiplied by up to fifty million. The rule now asks for a ratio that follows the index closely.
+- **A session without a target is left out.** The previous value was repeated, which counted as a day on which nothing moved.
+- **A sheet that is not shared says so.** Google's sign-in page was read as a table, and the message was about something else. A
+  server that does not answer is given up on after 30 seconds; it could hold the page for good. A "publish to web" link is explained.
+- **The grey bars on the Record page and the verdicts agree in every case.** Once one signal had passed, a second could be called
+  reliable with its dot still inside its bar. No verdict on the source sheet is affected.
+- **The tape no longer says "0.00%" for a figure that is not out yet.** It shows that series' own last move.
+### Added
+- **What closes a gap**, on the Model page and in The Reading. On the source sheet fair value covers about 46% of a gap within 20
+  sessions by moving to meet PE, and PE about 5%. A half-life alone suggested that PE does the moving.
+- **Two more notices**: a predictor without a new value for more than 5 sessions, and a last row dated in the future.
+### Changed
+- The run is about a third shorter: scoring the lookbacks took 12 seconds and takes a fraction of one, with identical results.
+- The README's evidence is measured again. BUY over 20 sessions: +1.59 points, adjusted p 0.15. Still no reliable signal.
+
+---
+
 ## [4.5.0] - 2026-12-28
 ### Added
 - **The terminal says what was done with the app**, one line for each thing, always in the same columns: time, session, page,

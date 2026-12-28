@@ -6,7 +6,7 @@
 
 Fair Value · Gap · Conviction · Track Record
 
-[![Version](https://img.shields.io/badge/version-4.5.0-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
+[![Version](https://img.shields.io/badge/version-4.6.0-2B5FD9)](CHANGELOG.md) [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)](requirements.txt) [![Streamlit](https://img.shields.io/badge/streamlit-1.52.2-FF4B4B)](requirements.txt) [![License](https://img.shields.io/badge/license-proprietary-6B7280)](LICENSE.md) [![Pragyam Family](https://img.shields.io/badge/pragyam-family-0F1217)](#the-pragyam-family)
 
 </div>
 
@@ -25,24 +25,26 @@ It is a gauge of relative cheapness. It is **not a proven trading signal**: see 
 
 ## What the evidence says
 
-Measured on the source sheet, 5,073 trading days from 8 Jun 2006 to 24 Dec 2026, with default settings. *Excess* is the average NIFTY return after a signal minus the average over all days, signed so positive means the signal was right. Entry is at the next day's close. No trading costs.
+Measured on the source sheet, 5,074 trading days from 8 Jun 2006 to 28 Dec 2026, with default settings. *Excess* is the average NIFTY return after a signal minus the average over all days, signed so positive means the signal was right. Entry is at the next day's close. No trading costs.
 
 | Horizon | Signal | Excess | p | Adjusted p | Episodes |
 |---|---|---|---|---|---|
-| 5 days | BUY | +0.26% | 0.190 | 0.76 | 33 |
-| 5 days | SELL | −0.17% | 0.370 | 1.00 | 39 |
-| 10 days | BUY | +0.65% | 0.083 | 0.41 | 33 |
-| 10 days | SELL | −0.30% | 0.418 | 1.00 | 39 |
-| 20 days | BUY | +1.41% | 0.048 | 0.29 | 29 |
-| 20 days | SELL | −0.04% | 0.943 | 1.00 | 33 |
+| 5 days | BUY | +0.31% | 0.136 | 0.54 | 33 |
+| 5 days | SELL | −0.22% | 0.273 | 0.82 | 37 |
+| 10 days | BUY | +0.74% | 0.049 | 0.24 | 32 |
+| 10 days | SELL | −0.39% | 0.302 | 0.82 | 37 |
+| 20 days | BUY | +1.59% | 0.025 | 0.15 | 28 |
+| 20 days | SELL | −0.15% | 0.803 | 0.82 | 31 |
 
-**1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four sub-periods tested, but no sub-period is significant alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
+**1. No signal has a statistically reliable edge.** BUY leans the right way at every horizon and, at 20 days, in all four five-year sub-periods, but only the last of those (2022 to 2026, p = 0.03, seven episodes) stands out alone, and 20-day BUY stops being significant once you allow for having run six tests. SELL shows nothing.
 
-**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.38%. The difference from the full model is +0.02 points (p = 0.97). The app shows this *simple rule* beside the model, on the Record page, so the comparison stays visible.
+**2. The model does not beat a rule with no model.** Scoring PE against its own 60-day-half-life average, through the same pipeline, gives a 20-day BUY excess of +1.39%. The difference from the full model is +0.20 points (p = 0.74). The app shows this *simple rule* beside the model, on the Record page, so the comparison stays visible.
 
-**3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.3).
+**3. Fair value is not a forecast.** The out-of-sample R² of 0.96 is measured against a flat average, which any slow-moving series beats. Yesterday's PE is a far closer guide (R² vs random walk = −10.2).
 
-**4. PB and DY are a choice, not a finding.** They share the index price with PE, so with them in, the gap mostly compares earnings with book value and dividends. Without them it compares PE with yields and breadth. 20-day BUY excess is +1.41% with and +0.79% without; the difference is not significant (p = 0.34). They stay in the defaults because the source sheet selects them.
+**4. A gap closes, but mostly not by PE moving.** Over 20 sessions fair value covers about 46% of a gap by moving to meet PE, and PE covers about 5% by moving to fair value. "Cheap" describes today; it says little about where PE goes next. The Model page shows this for whatever is being analysed.
+
+**5. PB and DY are a choice, not a finding.** They share the index price with PE, so with them in, the gap mostly compares earnings with book value and dividends. Without them it compares PE with yields and breadth. 20-day BUY excess is +1.59% with and +0.79% without; the difference is not significant (p = 0.22). They stay in the defaults because the source sheet selects them.
 
 Thresholds, lookbacks and predictors were chosen with this history in view, so even these figures lean optimistic. Tuning settings to improve the table would make it worse, not better.
 
@@ -71,7 +73,7 @@ streamlit run correl.py
 
 The sheet URL can also go in `.streamlit/secrets.toml` (or Streamlit Cloud secrets) as `GOOGLE_SHEET_URL = "..."`, which takes priority; the app never displays it. You can also paste a link or upload a file in the rail. The sheet must be viewable by anyone with the link. Python 3.10+.
 
-- **Run analysis** loads the data and starts one run, about 30 to 60 seconds on the source sheet. It continues in the background if you click something or refresh, and finished results are shared between sessions until the server restarts.
+- **Run analysis** loads the data and starts one run, about half a minute on the source sheet. It continues in the background if you click something or refresh, and finished results are shared between sessions until the server restarts.
 - **Changing the target, benchmark, date column or predictors does nothing until you press Run →.**
 - **Refresh data** fetches the sheet again and re-runs only if it changed. If the fetch fails, the last good data stays on screen.
 - **Start over** clears the session.
@@ -84,7 +86,7 @@ Any table with numeric columns works. The default layout:
 | Column | Role |
 |---|---|
 | `DATE` | Date. One format is chosen for the whole column; DD/MM/YYYY wins if ambiguous. If a date repeats, the first row is kept. |
-| `NIFTY50_PE` | Target |
+| `NIFTY50_PE` | Target. A row without one is left out. |
 | `NIFTY` | Benchmark, for measuring returns |
 | `AD_RATIO`, `REL_AD_RATIO`, `REL_BREADTH`, `COUNT` | Predictors: market breadth |
 | `IN02Y`, `IN10Y`, `IN30Y`, `INIRYY`, `REPO` | Predictors: Indian rates and inflation |
@@ -141,17 +143,22 @@ One function, `classify_conviction`, sets these for the signal, the regimes and 
 ### Diagnostics
 
 - **Gap half-life:** how quickly the gap closes, from an AR(1) fit with Kendall's bias correction. Shown for the past year and the full history.
+- **What closes it:** the share of a gap that each side covers within 20 sessions, the target or fair value.
 - **Projection:** the expected path of the gap with its 95% range.
 - **ADF / KPSS:** whether the gap reverts to a stable level.
 - **DFA Hurst:** below 0.5, moves in the gap tend to reverse; near 0.5, a random walk; above 0.5, they persist.
 
 ### How signals are tested
 
-Signals come in runs lasting weeks, so 795 BUY days are only about 30 separate events. The app slides the whole signal history along the return history through every offset. Each offset is a placebo with the same number and clustering of signals but no information, and *p* is the share of placebos that did at least as well. *Adjusted p* applies Holm's correction across the six tests. On simulated data with no edge, the adjusted table raised a false alarm in 3.5% to 7% of histories, close to the intended 5%.
+Signals come in runs lasting weeks, so 775 BUY days are only about 30 separate events. The app slides the whole signal history along the return history through every offset. Each offset is a placebo with the same number and clustering of signals but no information, and *p* is the share of placebos that did at least as well. *Adjusted p* applies Holm's correction across the six tests. On simulated data with no edge, the adjusted table raised a false alarm in 3.5% to 7% of histories, close to the intended 5%.
 
-### Change in how PE is calculated
+### Changes in how PE and PB are calculated
 
-On 31 March 2021 NSE moved the index PE to consolidated earnings, and PE fell from 40.43 to 33.20 on a day the index fell 1%. Unadjusted, this gave weeks of false BUY signals. When a price-linked target moves over 10% more than the benchmark in a day, earlier values are rescaled, as for a stock split, and the app says so. The `Actual` column therefore shows rescaled values before that date.
+On 31 March 2021 NSE moved the index PE to consolidated earnings, and PE fell from 40.43 to 33.20 on a day the index fell 1%. Unadjusted, this gave weeks of false BUY signals. On 29 September 2023 PB fell from 4.43 to 3.46 on a day the index rose 1.7%; as a predictor it took fair value down by 3 points and gave weeks of false SELL signals.
+
+When a price-linked ratio, the target or a predictor, moves over 10% more than the benchmark in a day, earlier values are rescaled, as for a stock split, and the app says so. The `Actual` column therefore shows rescaled values before that date. Price-linked means that the ratio follows the benchmark so closely, day by day, that such a jump is at least ten times its usual distance; market breadth does not qualify.
+
+Dividend yield is not covered. NSE's own figure went from 1.24 to 1.52 on 9 October 2026. A jump in dividends can be real, and nothing in the sheet tells the two apart, so the week of SELL that followed (14 to 21 October) stands in the record.
 
 ## Project Structure
 
@@ -164,7 +171,7 @@ aarambh/            the engine, no UI: engine (model, signals, statistics), data
                     jobs (one shared background run per configuration)
 ui/                 the family's UI layer (theme.css, theme.py, components.py, format.py),
                     verdict.py (the Read card's content), charts.py, tabs/ (one per page)
-tests/              86 offline tests
+tests/              165 offline tests
 ```
 
 ## Known Limits

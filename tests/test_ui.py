@@ -110,3 +110,31 @@ def test_notices_escape_names_from_the_sheet():
     notices = correl.notices_for(a, pd.Timestamp("2027-01-10").date())
     assert {"Older data", "No benchmark"} <= {n["title"] for n in notices}
     assert all("<b>" not in n["body"] for n in notices)
+    assert "A date in the future" in {n["title"] for n in correl.notices_for(a, pd.Timestamp("2026-12-01").date())}
+
+
+def test_notices_say_what_was_rescaled_and_what_stopped():
+    df = _frame()
+    df["PB"] = df["NIFTY"] / 5000
+    df.loc[:200, "PB"] *= 1.3
+    df.loc[df.index[-9:], "IN10Y"] = np.nan
+    prepared = prepare(df, Config(target="PE", date="DATE", benchmark="NIFTY", features=("IN10Y", "PB")))
+    bodies = {n["title"]: n["body"] for n in correl.notices_for(
+        build_analysis(prepared, run_engine(prepared, lambda *_: None)), pd.Timestamp("2026-12-24").date())}
+    assert "PB on" in bodies["Rescaled history"] and "(9 sessions)" in bodies["Predictors not updated"]
+
+
+def test_the_tape_shows_a_blank_cell_as_the_last_move_not_as_no_change():
+    df = _frame().assign(INDIAVIX=15.0)
+    df.loc[df.index[-3:], "INDIAVIX"] = [16.0, 20.0, np.nan]
+    tape = correl.tape_frame(df, Config("PE", "DATE", "NIFTY", ("IN10Y",)))
+    shown = [tape[c].tolist() for c in tape]
+    assert [16.0, 20.0] in shown and df["NIFTY"].tail(2).tolist() in shown
+
+
+def test_the_model_page_says_which_side_closes_the_gap():
+    words = tab_model.closing_words
+    assert words(0.1, 0.4, "PE").startswith("Mostly fair value") and words(0.4, 0.1, "PE").startswith("Mostly PE")
+    assert words(0.3, 0.3, "PE").startswith("Both") and words(-0.2, 0.1, "PE").startswith("Neither")
+    assert words(-0.1, 0.5, "PE").startswith("Mostly fair value")
+    assert words(float("nan"), 0, "PE").startswith("Too little")

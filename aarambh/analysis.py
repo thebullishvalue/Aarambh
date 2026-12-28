@@ -19,6 +19,7 @@ from .engine import (
     LOOKBACK_WINDOWS,
     MIN_DATA_POINTS,
     PERFORMANCE_BURN_IN,
+    SIGNIFICANCE,
     Z_THRESHOLD,
     FairValueEngine,
     classify_conviction,
@@ -26,9 +27,10 @@ from .engine import (
     signal_episodes,
 )
 
-#: Adjusted p-value below which a record counts as evidence, and the fewest episodes worth judging.
-SIGNIFICANCE = 0.05
+#: The fewest episodes worth judging. SIGNIFICANCE is the adjusted p-value below which one counts as evidence.
 MIN_EPISODES = 3
+#: Sessions a predictor may go without a new value before the reader is told.
+STALE_PREDICTOR_ROWS = 5
 #: The horizon the headline record is stated on.
 HEADLINE_HORIZON = FORWARD_HORIZONS[-1]
 
@@ -56,9 +58,10 @@ class Prepared:
     X: np.ndarray
     y: np.ndarray
     benchmark: np.ndarray | None
-    breaks: list[int]
+    breaks: dict[str, list[int]]          # column -> rows where its definition changed
     duplicates: list[str]                 # date labels that repeat an earlier row
     duplicate_rows: int
+    stale: dict[str, int] = field(default_factory=dict)      # predictor -> sessions its last value is carried over
 
 
 @dataclass
@@ -119,12 +122,20 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
         labels = df.loc[repeated, config.date].astype(str).unique().tolist()
 
     benchmark = data[config.benchmark].to_numpy(dtype=float) if config.benchmark else None
-    y, breaks = splice_definition_breaks(data[config.target].to_numpy(dtype=float), benchmark)
+    breaks: dict[str, list[int]] = {}
+    for name in (config.target, *features):           # PB and PE are price-linked alike, and NSE has redefined both
+        data[name], rows_at = splice_definition_breaks(data[name].to_numpy(dtype=float), benchmark)
+        if rows_at:
+            breaks[name] = rows_at
+
+    seen = clean_data(df, config.target, features, config.date, fill=False)[features].notna().to_numpy()
+    carried = {f: int(np.argmax(seen[::-1, i])) for i, f in enumerate(features) if seen[:, i].any()}
     return Prepared(
         config=config,
         dates=pd.to_datetime(data[config.date]) if config.date else pd.Series(np.arange(len(data))),
-        X=data[features].to_numpy(dtype=float), y=y, benchmark=benchmark,
+        X=data[features].to_numpy(dtype=float), y=data[config.target].to_numpy(dtype=float), benchmark=benchmark,
         breaks=breaks, duplicates=labels, duplicate_rows=rows,
+        stale={f: k for f, k in carried.items() if k > STALE_PREDICTOR_ROWS},
     )
 
 
@@ -177,6 +188,16 @@ def side_verdict(performance: dict, side: str) -> tuple[str, int]:
             if verdict == wanted:
                 return verdict, h
     return "TOO FEW", HEADLINE_HORIZON
+
+
+def who_closes(target: float, fair: float) -> str:
+    """Which side does the closing of a gap, from the share each covers: "target", "fair", "both",
+    "neither", or "" when it cannot be said."""
+    if not (np.isfinite(target) and np.isfinite(fair)):
+        return ""
+    if target + fair <= 0:
+        return "neither"
+    return "fair" if fair > 2 * target else "target" if target > 2 * fair else "both"
 
 
 def lookbacks(ts: pd.DataFrame) -> list[int]:

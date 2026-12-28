@@ -59,10 +59,11 @@ def section(key: str, context: str, rows) -> None:
 
 DATA = (
     ("Dates", "Rows are sorted by date, and only the first row for each date is used"),
-    ("Gaps", "Filled forwards only: a series that starts late is never filled with values from later on"),
-    ("Definition changes", f"When the target jumps more than {DEFINITION_BREAK_LIMIT:.0%} in a day and the benchmark does "
-                           f"not, earlier values are rescaled to the current basis, as for a stock split. NSE moved "
-                           f"index PE to consolidated earnings on 31 Mar 2021"),
+    ("Gaps", "Predictors are filled forwards only, never with values from later on, and a session without a target is left "
+             "out. Yields that are not out yet are carried over, so the latest fair value can still move a little"),
+    ("Definition changes", f"When a ratio tied to the index price jumps more than {DEFINITION_BREAK_LIMIT:.0%} in a day and "
+                           f"the index does not, earlier values are rescaled to the current basis, as for a stock split. "
+                           f"NSE changed index PE on 31 Mar 2021 and PB on 29 Sep 2023"),
     ("Circular predictors", f"A predictor correlated {CIRCULARITY_CORR_LIMIT:g} or more with the target or its "
                             f"reciprocal is the target restated, and stops the run"),
     ("Enough data", f"At least {MIN_DATA_POINTS} rows"),
@@ -88,7 +89,8 @@ SIGNAL = (
                    f"{DDM_LEAK_RATE:.0%} of the reading: −100 is cheap, +100 expensive"),
     ("Signal", f"BUY below −{CONVICTION_WEAK}, SELL above +{CONVICTION_WEAK}, HOLD between. Moderate from "
                f"{CONVICTION_MODERATE}, strong from {CONVICTION_STRONG}"),
-    ("Half-life", f"How long a gap takes to close by half, estimated over the last {OU_WINDOW} sessions"),
+    ("Half-life", f"How long a gap takes to close by half, estimated over the last {OU_WINDOW} sessions. Either side can "
+                  f"do the closing: Model, Gap Behaviour, says which does"),
 )
 
 RECORD = (
@@ -98,7 +100,7 @@ RECORD = (
     ("Episodes", "Signals come in runs, so days closer together than the horizon count as one episode: the honest "
                  "sample size"),
     ("Chance", "The signal history is slid along the returns to every other position. Each position is a placebo with the "
-               "same clustering and no information; p is the share that did at least as well"),
+               "same clustering and no information; p is the share that strayed at least as far from the average, either way"),
     ("Adjusted p", f"Holm's correction for judging {2 * len(FORWARD_HORIZONS)} records at once. Below {SIGNIFICANCE} counts "
                    f"as evidence"),
     ("Simple rule", f"Buys when the target is well under its own trailing average (half-life {SIMPLE_RULE_HALF_LIFE} "

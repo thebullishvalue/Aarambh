@@ -51,6 +51,9 @@ OU_PROJECTION_DAYS = 90
 OU_WINDOW = 252          # rows behind the "current" half-life
 MIN_DATA_POINTS = 80
 FORWARD_HORIZONS = (5, 10, 20)
+SIGNIFICANCE = 0.05                          # adjusted p-value below which a record counts as evidence
+FAMILY_SIZE = 2 * len(FORWARD_HORIZONS)      # BUY and SELL at every horizon are judged together
+FAMILY_LEVEL = SIGNIFICANCE / FAMILY_SIZE    # what the first of them has to beat
 PERFORMANCE_BURN_IN = 80  # rows skipped before scoring signals
 PLACEBO_MIN_SHIFT = 60
 SIMPLE_RULE_HALF_LIFE = 60  # model-free yardstick: target vs its own trailing average
@@ -59,7 +62,12 @@ SIMPLE_RULE_HALF_LIFE = 60  # model-free yardstick: target vs its own trailing a
 # the ratio is defined, not in valuation. On the NIFTY sheet it isolates exactly
 # one row: 31 Mar 2021 (PE 40.43 -> 33.20, index -1%), when NSE moved the index PE
 # to consolidated earnings. Left alone it produced weeks of false BUY signals.
+# NSE did the same to PB on 29 Sep 2023 (4.43 -> 3.46, index +1.7%), which as a predictor
+# cut fair value by 3 points overnight and produced six weeks of false SELL signals.
 DEFINITION_BREAK_LIMIT = 0.10
+# ... and only for a series whose usual daily distance from the benchmark is this many
+# times smaller. PE and PB: 0.03% and 0.13% a day. Market breadth: 4% and up.
+DEFINITION_BREAK_SIGMAS = 10
 DIVERGENCE_RECENT_ROWS = 5
 
 # Signal thresholds (conviction score → signal mapping)
@@ -88,7 +96,7 @@ Z_SCALE_MIN_PERIODS = 60
 # price, so the gap mostly measures earnings against book value and dividends;
 # without them it measures PE against yields and breadth. Neither has a proven
 # edge, and the difference between them is not statistically distinguishable
-# (20-day BUY excess +1.41% vs +0.79%, p = 0.34). It is a choice of question.
+# (20-day BUY excess +1.59% vs +0.79%, p = 0.22). It is a choice of question.
 DEFAULT_PREDICTORS = (
     "AD_RATIO", "COUNT", "REL_AD_RATIO", "REL_BREADTH",
     "IN10Y", "IN02Y", "IN30Y", "INIRYY", "REPO",
@@ -158,6 +166,27 @@ def ornstein_uhlenbeck_estimate(
     sigma = float(np.std(innovations)) * np.sqrt(2 * theta / (1 - a ** 2))
 
     return float(theta), mu, max(float(sigma), 1e-6)
+
+
+def gap_closing(actual: np.ndarray, fair: np.ndarray, horizon: int) -> tuple[float, float]:
+    """How a gap closes: the share of it the target covers within ``horizon`` rows by moving to fair
+    value, and the share fair value covers by moving to the target.
+
+    A half-life says that a gap closes, not who does the closing, and only the first is what "cheap"
+    promises. Each share is the least-squares slope of that side's later move on today's gap; the two
+    add up to the closing of the gap itself. Negative means the side moves away.
+    """
+    y, p = np.asarray(actual, dtype=np.float64), np.asarray(fair, dtype=np.float64)
+    ok = np.isfinite(y) & np.isfinite(p)
+    y, p = y[ok], p[ok]
+    if len(y) <= 2 * horizon:
+        return float("nan"), float("nan")
+    gap = (y - p)[:-horizon]
+    gap = gap - gap.mean()
+    size = float(gap @ gap)
+    if size < 1e-12:
+        return float("nan"), float("nan")
+    return (-float(gap @ (y[horizon:] - y[:-horizon])) / size, float(gap @ (p[horizon:] - p[:-horizon])) / size)
 
 
 def drift_diffusion_filter(
@@ -287,44 +316,36 @@ def compute_conformal_zscores(
     Returns:
         (z_scores, lower_bound, upper_bound) at conformal level 1-alpha.
     """
-    n = len(series)
-    z_scores = np.full(n, np.nan)
-    lower_bounds = np.full(n, np.nan)
-    upper_bounds = np.full(n, np.nan)
+    s = pd.Series(np.asarray(series, dtype=np.float64))
+    s = s.where(np.isfinite(s))
+    n = len(s)
+    row = np.arange(n)
 
-    for i in range(window, n):
-        window_data = series[i - window : i]  # EXCLUDE current point (no look-ahead)
+    def trailing(size: int):
+        return s.rolling(size, min_periods=1)
 
-        if np.sum(np.isfinite(window_data)) < min_periods:
-            continue
+    def before(values: pd.Series) -> np.ndarray:  # EXCLUDE the current point (no look-ahead)
+        return values.shift(1).to_numpy()
 
-        # Scale from a longer trailing window, expanding until it is filled
-        scale_start = max(i - scale_window, 0)
-        scale_data = series[scale_start:i]
-        if np.sum(np.isfinite(scale_data)) < min(scale_min_periods, i):
-            scale_data = window_data
+    formed = (row >= window) & (np.nan_to_num(before(trailing(window).count())) >= min_periods)
 
-        # Empirical quantiles for the conformal prediction interval
-        q_lower = np.nanpercentile(window_data, alpha / 2 * 100)
-        q_upper = np.nanpercentile(window_data, (1 - alpha / 2) * 100)
-        q_median = np.nanmedian(window_data)
+    # Scale from a longer trailing window, expanding until it is filled; the lookback's own
+    # window stands in while too few of those rows hold a value.
+    scale_rows = np.nan_to_num(before(trailing(scale_window).count()))
+    short = scale_rows < np.minimum(scale_min_periods, row)
 
-        # Z-score via quantile normalization (robust to outliers).
-        # The denominator MUST be an interquartile range: IQR / 1.349 is the
-        # standard robust estimator of sigma under normality. Using the
-        # alpha-level conformal range (2.5-97.5) here instead spans ~3.92 sigma,
-        # which shrank every z-score by ~2.9x AND made the shrinkage depend on
-        # window length (longer windows have wider empirical tails) -- so the
-        # five lookbacks were not on a comparable scale and |z| > Z_EXTREME was
-        # unreachable at 50D and 100D.
-        q25 = np.nanpercentile(scale_data, 25)
-        q75 = np.nanpercentile(scale_data, 75)
-        iqr = q75 - q25
-        if iqr > 1e-10:
-            z_scores[i] = (series[i] - q_median) / (iqr / 1.349)  # 1.349 = normal IQR/sigma
+    def scale_quantile(q: float) -> np.ndarray:
+        return np.where(short, before(trailing(window).quantile(q)), before(trailing(scale_window).quantile(q)))
 
-        lower_bounds[i] = q_lower
-        upper_bounds[i] = q_upper
+    # The denominator MUST be an interquartile range: IQR / 1.349 is the standard robust
+    # estimator of sigma under normality. The alpha-level range (2.5-97.5) spans ~3.92
+    # sigma, which shrank every z-score by ~2.9x and by a different amount per lookback.
+    iqr = scale_quantile(0.75) - scale_quantile(0.25)
+    level = before(trailing(window).median())
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z_scores = np.where(formed & (iqr > 1e-10), (s.to_numpy() - level) / (iqr / 1.349), np.nan)
+    lower_bounds = np.where(formed, before(trailing(window).quantile(alpha / 2)), np.nan)
+    upper_bounds = np.where(formed, before(trailing(window).quantile(1 - alpha / 2)), np.nan)
 
     return z_scores, lower_bounds, upper_bounds
 
@@ -375,7 +396,7 @@ def _detect_crossover_signals(z_scores: np.ndarray) -> tuple[np.ndarray, np.ndar
     return buy_signals, sell_signals
 
 
-def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[str, float]:
+def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int, level: float = FAMILY_LEVEL) -> dict[str, float]:
     """Forward return on signal days versus all days, with a placebo p-value.
 
     Signals arrive in runs lasting weeks and forward windows overlap, so the day
@@ -387,8 +408,8 @@ def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[s
 
     ``episodes`` counts signal runs more than one horizon apart: the honest
     sample size. ``excess`` is measured against holding throughout.
-    ``luck_limit`` is the excess, in either direction, that placebos exceed only
-    0.05/6 of the time.
+    ``luck_limit`` is the excess, in either direction, that puts the p-value at
+    ``level``: beyond it the p-value is lower, inside it is not.
     """
     f = np.asarray(forward, dtype=np.float64)
     on = np.asarray(active, dtype=bool)
@@ -412,10 +433,10 @@ def signal_edge(forward: np.ndarray, active: np.ndarray, horizon: int) -> dict[s
     spectrum = np.fft.rfft(f - f.mean()) * np.conj(np.fft.rfft(on.astype(float)))
     edges = np.fft.irfft(spectrum, n) / k
     skip = min(PLACEBO_MIN_SHIFT, n // 10)  # near-zero offsets are not placebos
-    placebo = np.abs(edges[skip : n - skip])
+    placebo = np.abs(edges[skip : n - skip + 1])
     result["p_value"] = float((1 + np.sum(placebo >= abs(result["excess"]) - 1e-12)) / (1 + len(placebo)))
-    # The edge a signal must exceed to count once all six tests are allowed for.
-    result["luck_limit"] = float(np.quantile(placebo, 1 - 0.05 / (2 * len(FORWARD_HORIZONS))))
+    beaten_by = max(int(np.ceil(level * (1 + len(placebo)))) - 2, 0)      # placebos that may do as well
+    result["luck_limit"] = float(np.sort(placebo)[::-1][beaten_by])
     return result
 
 
@@ -663,6 +684,8 @@ class FairValueEngine:
             "kpss_pvalue": self.ou_params["kpss_pvalue"],
             "hurst": self.hurst,
             "theta_stable": self.ou_params["theta_stable"],
+            "target_closes": self.ou_params["target_closes"],
+            "fair_closes": self.ou_params["fair_closes"],
         }
 
     def get_model_stats(self) -> dict:
@@ -704,6 +727,16 @@ class FairValueEngine:
         sides = [results[h][side] for h in FORWARD_HORIZONS for side in ("buy", "sell")]
         for side, adjusted in zip(sides, holm_adjust([s["p_value"] for s in sides]), strict=True):
             side["p_adjusted"] = adjusted
+
+        # Holm asks less of the rest once some have passed. The reach of chance that is drawn
+        # follows it, so that a dot beyond its bar and a verdict of "reliable" are the same thing.
+        passed = sum(s["p_adjusted"] < SIGNIFICANCE for s in sides)
+        if passed:
+            level = SIGNIFICANCE / max(FAMILY_SIZE - passed, 1)
+            for period in FORWARD_HORIZONS:
+                fwd = ts[f"{prefix}{period}"].to_numpy()[burn_in:]
+                for side, active in (("buy", scores < -CONVICTION_WEAK), ("sell", scores > CONVICTION_WEAK)):
+                    results[period][side]["luck_limit"] = signal_edge(fwd, active, period, level)["luck_limit"]
         return results
 
     # ── Private: Walk-Forward Regression ──────────────────────────────────
@@ -977,7 +1010,9 @@ class FairValueEngine:
                     console.warning(f"Stationarity tests: {e}")
 
         ratio = theta / theta_full
+        target_closes, fair_closes = gap_closing(self.y, self.predictions, FORWARD_HORIZONS[-1])
         self.ou_params = {
+            "target_closes": target_closes, "fair_closes": fair_closes,
             "theta": theta, "mu": mu, "sigma": sigma,
             "half_life": np.log(2) / theta,
             "half_life_full": np.log(2) / theta_full,
