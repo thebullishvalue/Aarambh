@@ -13,6 +13,14 @@ _Nothing yet._
 
 ---
 
+## [4.6.3] - 2026-12-28 — Streamlit's check is not a visitor
+### Fixed
+- **The log keeps to those who use the app.** Streamlit runs the app by itself every few minutes to see that it works, and
+  each time read as a new visitor. The check is now said once, under the session `self`, and again only when its answer
+  changes.
+
+---
+
 ## [4.6.2] - 2026-12-28 — A third pass
 ### Fixed
 - **ElasticNet, one of the four models, is now solved to the end.** It stopped early, and on some days fair value was up to 0.8 PE points
