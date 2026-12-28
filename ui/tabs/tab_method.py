@@ -13,6 +13,7 @@ import html as html_mod
 import streamlit as st
 
 from aarambh.analysis import SIGNIFICANCE
+from aarambh.data import SPIKE_LIMIT
 from aarambh.engine import (
     CIRCULARITY_CORR_LIMIT,
     CONVICTION_MODERATE,
@@ -27,6 +28,7 @@ from aarambh.engine import (
     MAX_TRAIN_SIZE,
     MIN_DATA_POINTS,
     OU_WINDOW,
+    PERFORMANCE_BURN_IN,
     REFIT_INTERVAL,
     SIMPLE_RULE_HALF_LIFE,
     WEIGHT_WINDOW,
@@ -58,12 +60,14 @@ def section(key: str, context: str, rows) -> None:
 
 
 DATA = (
-    ("Dates", "Rows are sorted by date, and only the first row for each date is used"),
+    ("Dates", "Rows are sorted by date, and only the first row for each date is used. A row dated in the future is left out"),
     ("Gaps", "Predictors are filled forwards only, never with values from later on, and a session without a target is left "
              "out. Yields that are not out yet are carried over, so the latest fair value can still move a little"),
     ("Definition changes", f"When a ratio tied to the index price jumps more than {DEFINITION_BREAK_LIMIT:.0%} in a day and "
                            f"the index does not, earlier values are rescaled to the current basis, as for a stock split. "
                            f"NSE changed index PE on 31 Mar 2021 and PB on 29 Sep 2023"),
+    ("Slips", f"A benchmark value that leaps more than {SPIKE_LIMIT:.0%} and back the next session is a typo, and the close before "
+              f"it stands in"),
     ("Circular predictors", f"A predictor correlated {CIRCULARITY_CORR_LIMIT:g} or more with the target or its "
                             f"reciprocal is the target restated, and stops the run"),
     ("Enough data", f"At least {MIN_DATA_POINTS} rows"),
@@ -85,27 +89,27 @@ SIGNAL = (
                   f"last {Z_SCALE_WINDOW}"),
     ("Cheap / expensive", f"A lookback votes once the distance passes {Z_THRESHOLD:g}σ, and counts half as much again past "
                           f"{Z_EXTREME:g}σ"),
-    ("Conviction", f"Expensive votes minus cheap votes, smoothed so that each session replaces "
-                   f"{DDM_LEAK_RATE:.0%} of the reading: −100 is cheap, +100 expensive"),
+    ("Conviction", f"Expensive votes minus cheap votes, as a percentage, smoothed so that each session replaces "
+                   f"{DDM_LEAK_RATE:.0%} of the reading, then eased so that it stays inside −100, cheap, and +100, expensive"),
     ("Signal", f"BUY below −{CONVICTION_WEAK}, SELL above +{CONVICTION_WEAK}, HOLD between. Moderate from "
                f"{CONVICTION_MODERATE}, strong from {CONVICTION_STRONG}"),
     ("Half-life", f"How long a gap takes to close by half, estimated over the last {OU_WINDOW} sessions. Either side can "
-                  f"do the closing: Model, Gap Behaviour, says which does"),
+                  f"do the closing: Gap Behaviour, on the Model page, says whether one does most of it"),
 )
 
 RECORD = (
     ("Horizons", f"{_horizons} sessions, entered at the close after the signal"),
     ("Advantage", "The average move after a signal minus the average move after any session. For SELL the sign is "
                   "turned round, so positive always means the signal was right"),
-    ("Episodes", "Signals come in runs, so days closer together than the horizon count as one episode: the honest "
+    ("Episodes", "Signals come in runs, so days no further apart than the horizon count as one episode: the honest "
                  "sample size"),
-    ("Chance", "The signal history is slid along the returns to every other position. Each position is a placebo with the "
+    ("Chance", "The signal history is slid along the returns to every position not close to its own. Each is a placebo with the "
                "same clustering and no information; p is the share that strayed at least as far from the average, either way"),
     ("Adjusted p", f"Holm's correction for judging {2 * len(FORWARD_HORIZONS)} records at once. Below {SIGNIFICANCE} counts "
                    f"as evidence"),
-    ("Simple rule", f"Buys when the target is well under its own trailing average (half-life {SIMPLE_RULE_HALF_LIFE} "
-                    f"sessions), scored the same way: the bar the model has to clear"),
-    ("Not included", "Trading costs. The thresholds were chosen on this same history"),
+    ("Simple rule", f"Buys when the target is well under its own trailing average, in which a session loses half its weight "
+                    f"every {SIMPLE_RULE_HALF_LIFE}, and scored the same way: the bar the model has to clear"),
+    ("Not included", f"Trading costs, and the first {PERFORMANCE_BURN_IN} sessions. The thresholds were chosen on this same history"),
 )
 
 

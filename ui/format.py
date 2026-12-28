@@ -55,6 +55,23 @@ def signed(v, dp: int = 2) -> str:
     return s.replace("-", "−")
 
 
+def near(v, limits, dp: int = 2) -> str:
+    """``signed``, with the decimals that show which side of a limit it stands: a conviction of −19.7 is a HOLD
+    and −20.3 a BUY, and both printed as −20."""
+    if _isnull(v):
+        return DASH
+    for d in range(dp, dp + 4):
+        if not any(round(abs(float(v)), d) == limit != abs(float(v)) for limit in limits):
+            break
+    return signed(v, d)
+
+
+def points(v) -> str:
+    """A distance to a line, never "0" while there is one."""
+    v = abs(float(v))
+    return f"{v:.0f}" if v >= 1 else f"{v:.1f}" if v >= 0.05 else "less than 0.1"
+
+
 def pct(v, dp: int = 1, signed: bool = True) -> str:
     """A percentage that already arrives in percent units (12.4 → +12.4%)."""
     if _isnull(v):
@@ -99,11 +116,11 @@ def rho(v, dp: int = 3) -> str:
 
 
 def pvalue(v) -> str:
-    """A p-value. Below the resolution of the permutation grid, say so."""
+    """A p-value. Below the resolution of the permutation grid, say so; beside the limit, show which side."""
     if _isnull(v):
         return DASH
     p = float(v)
-    return "< 0.001" if p < 0.001 else f"{p:.3f}"
+    return "< 0.001" if p < 0.001 else near(p, (0.05,), 3).lstrip("+")
 
 
 def days(v) -> str:
@@ -137,6 +154,10 @@ def tone_of(v, invert: bool = False) -> str:
     return up if n > 0 else dn
 
 
+#: Closed sessions without a new row after which the data is called stale, on the badge and in the notice alike.
+STALE_AFTER = 3
+
+
 def age_label(sessions_behind: int) -> tuple[str, str]:
     """Data freshness → (label, tone). Stale data is labelled, never hidden.
 
@@ -144,7 +165,7 @@ def age_label(sessions_behind: int) -> tuple[str, str]:
     Thursday's close read "T-3" on a Sunday after a holiday, with nothing newer to be had."""
     if sessions_behind <= 0:
         return "CURRENT", "pos"
-    if sessions_behind <= 3:
+    if sessions_behind <= STALE_AFTER:
         return f"T-{sessions_behind}", "info"
     if sessions_behind <= 10:
         return f"STALE {sessions_behind}D", "warn"

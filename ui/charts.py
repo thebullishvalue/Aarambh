@@ -87,8 +87,10 @@ def fair_value_stack(view: pd.DataFrame, name: str, starts: dict[str, pd.Index])
     return fig
 
 
-def lookback_heatmap(frame: pd.DataFrame, weekly: bool) -> go.Figure:
-    """Each lookback's z-score over time: green where it found the gap cheap, red where expensive."""
+def lookback_heatmap(frame: pd.DataFrame, weekly: bool, last: pd.Timestamp | None = None) -> go.Figure:
+    """Each lookback's z-score over time: green where it found the gap cheap, red where expensive. A week stands at
+    its Friday; ``last``, the newest session, keeps the open week from naming a day that has not come."""
+    ends = [fmt.when(min(d, last) if last is not None else d) for d in frame.index] if weekly else list(frame.index)
     edge = Z_EXTREME + 1.0
     pos = lambda z: (z + edge) / (2 * edge)  # noqa: E731
     scale = [[0, chart_color("emerald")], [pos(-Z_THRESHOLD) - 0.001, chart_rgba("emerald", 0.35)],
@@ -96,12 +98,13 @@ def lookback_heatmap(frame: pd.DataFrame, weekly: bool) -> go.Figure:
              [pos(Z_THRESHOLD) + 0.001, chart_rgba("rose", 0.35)], [1, chart_color("rose")]]
     fig = go.Figure(go.Heatmap(
         z=frame.T.to_numpy(), x=frame.index, y=list(frame.columns), zmin=-edge, zmax=edge, colorscale=scale,
-        colorbar=dict(title=dict(text="Z", font=dict(size=12)), tickvals=[-Z_EXTREME, -Z_THRESHOLD, 0, Z_THRESHOLD, Z_EXTREME],
+        colorbar=dict(title=dict(text="σ", font=dict(size=12)), tickvals=[-Z_EXTREME, -Z_THRESHOLD, 0, Z_THRESHOLD, Z_EXTREME],
                       ticktext=["−2", "−1", "0", "+1", "+2"],
                       tickfont=dict(size=12, family="JetBrains Mono, monospace"), thickness=10),
-        text=[[f"{fmt.signed(v)}σ · {lookback_state(v).lower()}" if pd.notna(v) else "" for v in row]
+        customdata=[ends] * len(frame.columns),
+        text=[[f"{fmt.near(v, (Z_THRESHOLD,))}σ · {lookback_state(v).lower()}" if pd.notna(v) else "" for v in row]
               for row in frame.T.to_numpy()],
-        hovertemplate=("<b>%{y}</b><br>" + ("Week to %{x|%d %b %Y}" if weekly else "Row %{x}")
+        hovertemplate=("<b>%{y}</b><br>" + ("Week to %{customdata}" if weekly else "Row %{x}")
                        + "<br>%{text}<extra></extra>"),
         hoverongaps=False, ygap=2,
     ))
@@ -124,27 +127,27 @@ def chance_chart(performance: dict) -> go.Figure:
         for h in FORWARD_HORIZONS:
             row = performance[h][side]
             limit = row["luck_limit"] if np.isfinite(row["luck_limit"]) else 0.0
-            order.append(f"{label} · {h}d")
+            order.append(f"{label} · {h}")
             bars.append(order[-1])
             limits.append(limit)
             reach = max(reach, limit, abs(row["excess"]))
     fig.add_trace(go.Bar(y=bars, x=[2 * v for v in limits], base=[-v for v in limits], orientation="h", width=0.3,
                          name="Reach of chance", marker=dict(color=chart_rgba("slate", 0.28)),
                          customdata=[[f"{v:.2f}"] for v in limits],
-                         hovertemplate="%{y}<br>chance reaches ±%{customdata[0]} pts<extra></extra>"))
+                         hovertemplate="%{y} sessions<br>chance reaches ±%{customdata[0]} pts<extra></extra>"))
     for label, side, tone in groups:
         rows = [performance[h][side] for h in FORWARD_HORIZONS]
         fig.add_trace(go.Scatter(
-            y=[f"{label} · {h}d" for h in FORWARD_HORIZONS], x=[r["excess"] if r["count"] else None for r in rows],
+            y=[f"{label} · {h}" for h in FORWARD_HORIZONS], x=[r["excess"] if r["count"] else None for r in rows],
             mode="markers+text", name=label, marker=dict(size=10, color=chart_color(tone)),
             text=[fmt.signed(r["excess"]) if r["count"] else "" for r in rows], textposition="top center",
             textfont=dict(size=12, family="JetBrains Mono, monospace"), cliponaxis=False,
             customdata=[[fmt.signed(r["excess"]), r["episodes"]] for r in rows],
-            hovertemplate="%{y}<br>%{customdata[0]} pts · %{customdata[1]} episodes<extra></extra>",
+            hovertemplate="%{y} sessions<br>%{customdata[0]} pts · episodes: %{customdata[1]}<extra></extra>",
         ))
     fig.update_layout(**chart_layout(height=130 + 42 * len(order), show_legend=True))   # room for each figure above its own bar
     fig.update_layout(hovermode="closest")
-    style_axes(fig, x_title="Points vs average", y_range=[len(order) - 0.4, -0.7])
+    style_axes(fig, x_title="Points", y_range=[len(order) - 0.4, -0.7])
     fig.add_vline(x=0, line_color=grid_rgba(0.25), line_width=1)
     fig.update_xaxes(range=[-reach * 1.15, reach * 1.15], showspikes=False)
     fig.update_yaxes(showgrid=False, categoryorder="array", categoryarray=order, showspikes=False)

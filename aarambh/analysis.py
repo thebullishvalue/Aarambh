@@ -114,9 +114,9 @@ def prepare(df: pd.DataFrame, config: Config) -> Prepared:
 
     circular = find_circular_predictors(data, config.target, features)
     if circular:
-        listed = ", ".join(f"{name} (|r| = {corr:.3f})" for name, corr in circular)
-        raise InputError(f"{listed} restates the target rather than explaining it. Fair value would equal the "
-                         f"target by construction, and the gap would be rounding error.")
+        listed = ", ".join(f"{name} (correlation {corr:.3f})" for name, corr in circular)
+        raise InputError(f"{listed} restate{'s' * (len(circular) == 1)} the target rather than explaining it. Fair value would equal the "
+                         f"target, and the gap would be rounding error. Take {'it' if len(circular) == 1 else 'them'} out of the predictors.")
 
     labels: list[str] = []
     rows, future = 0, []

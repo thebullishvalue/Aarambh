@@ -12,20 +12,22 @@ import re
 import pandas as pd
 import streamlit as st
 
+from aarambh.engine import Z_THRESHOLD
 from config import friendly
 from ui import format as fmt
 from ui.components import render_kpi_strip, render_section_header, render_table_panel
 from ui import usage
+from ui.verdict import LINES
 
 
 def daily_table(view: pd.DataFrame, target: str) -> pd.DataFrame:
     """The daily table as the page shows it; the CSV keeps every column raw."""
     out = pd.DataFrame({
         target: view["Actual"], "Fair value": view["FairValue"], "Gap": [fmt.signed(v) for v in view["Residual"]],
-        "Average Z": [fmt.signed(v) for v in view["AvgZ"]],
+        "Average distance σ": [fmt.near(v, (Z_THRESHOLD,)) for v in view["AvgZ"]],
         "Cheap": [f"{v:.0f}%" for v in view["OversoldBreadth"]],
         "Expensive": [f"{v:.0f}%" for v in view["OverboughtBreadth"]],
-        "Conviction": [fmt.signed(v, 0) for v in view["ConvictionBounded"]], "Signal": view["Signal"].str.title(),
+        "Conviction": [fmt.near(v, LINES, 0) for v in view["ConvictionBounded"]], "Signal": view["Signal"].str.title(),
     }, index=view.index)
     if isinstance(view.index, pd.DatetimeIndex):
         out.index = view.index.date
@@ -53,8 +55,8 @@ def render(a, view: pd.DataFrame, tf: str, label: str) -> None:
 
     render_section_header(
         "Daily Fair Value",
-        "Every session in the window, newest first. Cheap and Expensive are the shares of lookbacks finding the gap "
-        "unusual.",
+        "Every session in the window, newest first. Cheap and Expensive are the shares of lookbacks on which the gap "
+        "was unusual.",
         icon="layers",
     )
     name = friendly(a.config.target)
@@ -69,4 +71,4 @@ def render(a, view: pd.DataFrame, tf: str, label: str) -> None:
 
     render_table_panel(table, key="data-daily", window=True, index_label="Date" if a.dated else "Row",
                        context=f"{name} · {tf} · {len(table):,} sessions · newest first", max_height=560,
-                       footer="The download has every computed column.", actions=_download)
+                       footer="The download holds the same sessions and every column the engine computes, under its own names.", actions=_download)

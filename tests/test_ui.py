@@ -59,12 +59,12 @@ def test_the_read_matches_the_engine(a):
     read = build_read(a)
     assert read["signal"] == a.signal["signal"]
     assert f"{a.signal['fair_value']:,.2f}" in read["headline"]
-    assert ("below" if a.signal["residual"] < 0 else "above") in read["headline"]
+    assert ("below" if a.signal["residual"] < 0 else "above") in read["headline"] or "level with" in read["headline"]
     titles = [row["title"] for row in read["evidence"]]
     assert titles == ["Gap", "Lookbacks", "Conviction", "Direction", "Model agreement"]
     assert all(0 <= row["value"] <= 1 for row in read["evidence"])
     assert (read["caveat"] is None) == a.on_returns
-    assert record_word(a) in {"Reliable", "Contrary", "Unproven", "Too few"}
+    assert record_word(a) in tab_record.VERDICT.values()
 
 
 @pytest.mark.parametrize("call, score, css", [("BUY", -47.0, "buy"), ("SELL", 47.0, "sell"), ("HOLD", 0.0, "hold")])

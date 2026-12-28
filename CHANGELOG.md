@@ -13,6 +13,31 @@ _Nothing yet._
 
 ---
 
+## [4.7.0] - 2026-12-28 — Every line says what the engine does
+Every sentence, label and note was read against the code. No reading, signal or record has changed.
+
+### Fixed
+- **A figure never rounds across its line.** A conviction of −19.7 is a HOLD and −20.3 a BUY, and both read "−20". Beside
+  a line a figure now shows the decimals that tell which side it is on; so do distances in σ and p-values.
+- **The record is worded for the side it is about.** A SELL that works is followed by worse moves than usual, and the card
+  said it had "beaten" holding the index. It now says better, worse, or cannot be told from the usual move.
+- **One verdict, one name.** The bar said "Contrary" and the Record page "Reliably wrong"; "Unproven" was also "Not beyond
+  chance".
+- **The badge and the notice agree on old data.** Both now count closed sessions and turn at the same number.
+- **A gap that rounds to 0.0% is "level with" fair value**, and a ranking is never the "0th" or the "100th percentile".
+- **The open week on the Lookbacks chart** named a Friday that had not come. It names the latest session.
+- **The Method page** leaves out no step: rows dated ahead, typing slips, the easing of conviction, and the first sessions,
+  which are not scored.
+- **No loose lines.** Notes stand under the table they are about, and an empty list has its own box.
+- **An error is told in plain words**, with what to do about it. Its own text goes to the log.
+
+### Changed
+- "Average Z" is Average Distance, and "Skill vs Yesterday" and "Fit vs Average" are Skill Over Yesterday and Skill Over
+  Average: they are the same measure.
+- Every input in the rail has a help note.
+
+---
+
 ## [4.6.4] - 2026-12-28 — A card's note stays on the page
 ### Fixed
 - **The note behind the small ? on a card is whole.** On a phone the left card's note could run off the page. A note

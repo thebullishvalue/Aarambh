@@ -14,21 +14,23 @@ from __future__ import annotations
 
 import pandas as pd
 
-from aarambh.analysis import HEADLINE_HORIZON, SIGNIFICANCE, judge, reliable_signals
-from aarambh.engine import FORWARD_HORIZONS
+from aarambh.analysis import HEADLINE_HORIZON, MIN_EPISODES, SIGNIFICANCE, judge, reliable_signals
+from aarambh.engine import FORWARD_HORIZONS, PERFORMANCE_BURN_IN
 from config import friendly
 from ui import charts
 from ui import format as fmt
 from ui.components import (
     render_chart_panel,
+    render_empty_state,
     render_kpi_strip,
-    render_note,
     render_section_header,
     render_table_panel,
 )
-from ui.tabs.tab_engine import signal_log
+from ui.tabs.tab_engine import LOG_FOOT, signal_log
 
-VERDICT = {"RELIABLE": "Reliable", "CONTRARY": "Reliably wrong", "UNPROVEN": "Not beyond chance", "TOO FEW": "Too few cases"}
+_horizons = ", ".join(str(h) for h in FORWARD_HORIZONS[:-1]) + f" or {FORWARD_HORIZONS[-1]}"
+
+VERDICT = {"RELIABLE": "Reliable", "CONTRARY": "Reliably wrong", "UNPROVEN": "Unproven", "TOO FEW": "Too few cases"}
 _TONE = {"RELIABLE": "success", "CONTRARY": "danger"}
 
 
@@ -36,22 +38,28 @@ def _points(v: float) -> str:
     return f"{fmt.signed(v)} pts"
 
 
+def _episodes(row: dict) -> str:
+    return f"{row['episodes']} episode{'s' * (row['episodes'] != 1)}"
+
+
 def signal_cards(a) -> list[dict]:
     row = a.performance[HEADLINE_HORIZON]
     cards = []
     for label, side, tip in (
-        ("BUY", "buy", "Average advantage in the sessions after a BUY signal, against any session."),
-        ("SELL", "sell", "Signed so that positive means the signal was right: the index did worse than usual."),
+        ("BUY", "buy", f"The average move in the {HEADLINE_HORIZON} sessions after a BUY day less the average after any session, in "
+                        "percentage points."),
+        ("SELL", "sell", "The same for SELL, with the sign turned round: positive means the signal was right, and what followed was worse "
+                          "than usual."),
     ):
         r, verdict = row[side], judge(row[side])
         cards.append({"label": f"{label} · {HEADLINE_HORIZON} sessions", "value": _points(r["excess"]) if r["count"] else "—",
-                      "subtext": f"{VERDICT[verdict]} · {r['episodes']} episodes",
+                      "subtext": f"{VERDICT[verdict]} · {_episodes(r)}",
                       "color_class": _TONE.get(verdict, "neutral"), "tooltip": tip})
     r = row["simple"]
     cards.append({"label": f"Simple rule · {HEADLINE_HORIZON} sessions", "value": _points(r["excess"]) if r["count"] else "—",
-                  "subtext": f"no model in it · {r['episodes']} episodes", "color_class": "neutral",
-                  "tooltip": "Buys when the target is well under its own trailing average. If the model cannot beat "
-                             "this, its complexity is not earning anything."})
+                  "subtext": f"no model in it · {_episodes(r)}", "color_class": "neutral",
+                  "tooltip": "Buys when the target is well under its own recent average. If the model cannot beat this, its "
+                             "complexity earns nothing."})
     cards.append({"label": "Any session", "value": f"{fmt.signed(row['bench_avg'])}%",
                   "subtext": f"the baseline · average {HEADLINE_HORIZON}-session move", "color_class": "accent"})
     return cards
@@ -66,10 +74,10 @@ def horizon_table(a) -> pd.DataFrame:
                 "Signal": label, "Sessions ahead": h, "Episodes": r["episodes"], "Signal days": r["count"],
                 "Average %": fmt.signed(r["avg"]) if has else fmt.DASH,
                 "Any session %": fmt.signed(a.performance[h]["bench_avg"]),
-                "Advantage": fmt.signed(r["excess"]) if has else fmt.DASH,
+                "Advantage pts": fmt.signed(r["excess"]) if has else fmt.DASH,
                 "p": fmt.pvalue(r["p_value"]) if has else fmt.DASH,
                 "Adjusted p": fmt.pvalue(r["p_adjusted"]) if has and "p_adjusted" in r else fmt.DASH,
-                "Verdict": VERDICT[judge(r)] if "p_adjusted" in r else "Yardstick",
+                "Verdict": VERDICT[judge(r)] if "p_adjusted" in r else "Not judged",
             })
     return pd.DataFrame(rows)
 
@@ -92,36 +100,36 @@ def render(a) -> None:
     # ── 1 · TRUST ─────────────────────────────────────────────────────────
     answer = (f"The record supports {' and '.join(f'{side.upper()} over {h} sessions' for side, h in works)}."
               if works else "No signal has reliably worked.")
+    untested = any(a.performance[h][s]["episodes"] < MIN_EPISODES for h in FORWARD_HORIZONS for s in ("buy", "sell", "simple"))
     render_section_header(
         "Signal Record",
         f"{answer}{comparison(a)} Points are percentage points of {measured}, above or below its usual move.",
         icon="shield", accent="emerald",
     )
     render_kpi_strip(signal_cards(a), max_cols=4, key="record-signals")
-    if not a.on_returns:
-        render_note(f"No benchmark is selected, so this measures moves in {measured}, not returns: a PE falls when "
-                    f"earnings rise even if the price does not move. Pick a benchmark in the rail.")
 
     # ── 2 · ANCHOR ────────────────────────────────────────────────────────
     render_section_header(
         "Signals Against Chance",
-        "Dots are each signal's average advantage, positive meaning the signal was right. The grey bars are how far "
-        "chance alone can take it: a dot inside its bar is not evidence.",
+        f"Each dot is a signal's average advantage over the {_horizons} sessions that followed; above 0 the signal was right. "
+        "Its grey bar is how far chance alone can take it: a dot inside is not evidence.",
         icon="activity",
     )
     render_chart_panel(charts.chance_chart(a.performance), key="record-chance",
-                       context=f"{measured} · advantage by sessions ahead",
-                       footer="Grey bars come from sliding the signal history along the returns to every other position.")
+                       context=f"{measured} · points against any session",
+                       footer="The bars come from sliding the signal history along the returns, to every position not close to "
+                              "its own." + (f" No bar: fewer than {MIN_EPISODES} episodes to test." if untested else ""))
 
     # ── 3 · STATE ─────────────────────────────────────────────────────────
     render_section_header(
         "By Horizon",
-        f"Every signal at every horizon. Adjusted p allows for judging six at once; below {SIGNIFICANCE} counts as "
-        f"evidence.",
+        f"Every signal over every horizon. p is how often chance alone strays as far; adjusted p allows for judging "
+        f"six at once, and counts as evidence below {SIGNIFICANCE}. The simple rule is there to compare with.",
         icon="crosshair", accent="cyan",
     )
     render_table_panel(horizon_table(a), key="record-horizons", context=ctx, label_col="Signal",
-                       sign_color_cols={"Advantage"}, max_height=320)
+                       sign_color_cols={"Advantage pts"}, max_height=320,
+                       footer=f"Trading costs are not included. The first {PERFORMANCE_BURN_IN} sessions are not scored.")
 
     # ── 4 · EVENTS ────────────────────────────────────────────────────────
     render_section_header(
@@ -132,8 +140,7 @@ def render(a) -> None:
     )
     log = signal_log(a)
     if log.empty:
-        render_note("There has been no signal in this history.")
+        render_empty_state("No signals yet", "Conviction has not crossed a signal line in this history.", eyebrow="Record")
     else:
-        render_table_panel(log, key="record-episodes", context=f"{len(log)} episodes", label_col="Began",
-                           sign_color_cols={log.columns[-1]}, max_height=420)
-    render_note("Trading costs are not included. Past patterns are evidence, not a guarantee.")
+        render_table_panel(log, key="record-episodes", context=f"{len(log)} episode{'s' * (len(log) != 1)}", label_col="Began",
+                           sign_color_cols={log.columns[-1]}, max_height=420, footer=LOG_FOOT)

@@ -28,7 +28,6 @@ from aarambh.engine import (
     MIN_DATA_POINTS,
     REFIT_INTERVAL,
 )
-from config import TAGLINE
 from ui.components import _phrases, render_header, render_kpi_strip, render_section_header
 
 #: The three engines, in the order the argument runs: the model makes the estimate, the
@@ -42,7 +41,7 @@ _SYSTEM_PANELS = (
       ("Learns from", f"Up to {MAX_TRAIN_SIZE} earlier sessions"),
       ("Refitted", f"Every {REFIT_INTERVAL} sessions"))),
     ("CONVICTION", "Confirmation · how unusual",
-     "Compares today's gap with its own recent past over five lookbacks, and smooths their votes "
+     "Compares the latest gap with its own recent past over five lookbacks, and smooths their votes "
      "into one number from −100, cheap, to +100, expensive. Crossing a line gives a BUY or a SELL; "
      "everything between is a HOLD.",
      (("Lookbacks", "/".join(str(lb) for lb in LOOKBACK_WINDOWS) + " sessions"),
@@ -53,7 +52,7 @@ _SYSTEM_PANELS = (
      "history, and against what chance alone would produce. A rule with no model in it is scored "
      "beside it, as the bar to clear.",
      (("Horizons", ", ".join(str(h) for h in FORWARD_HORIZONS) + " sessions"),
-      ("Unit", "Separate episodes, not days"),
+      ("Counted in", "Separate episodes"),
       ("Baseline", "Any session, same history"))),
 )
 
@@ -115,7 +114,7 @@ def render_landing_page() -> None:
 
     render_section_header(
         "Inputs & Scope",
-        f"What a run reads, and what it can be pointed at. {TAGLINE}.",
+        "What a run reads, and what it can be pointed at.",
         icon="database",
     )
     render_kpi_strip(

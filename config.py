@@ -31,9 +31,6 @@ TIMEFRAMES: dict[str, int | None] = {
 }
 DEFAULT_TIMEFRAME = "6M"
 
-#: Days old before a notice says the reading may be out of date.
-STALE_DATA_DAYS = 4
-
 #: Sheet columns as the pages name them. Anything not listed keeps its own name.
 FRIENDLY_NAMES = {
     "NIFTY": "NIFTY 50", "NIFTY50_PE": "NIFTY 50 PE", "NIFTY50_PB": "NIFTY 50 PB",

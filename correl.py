@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -35,7 +36,6 @@ for attempt in boot.attempts():
             COMPANY,
             DEFAULT_TIMEFRAME,
             PRODUCT_NAME,
-            STALE_DATA_DAYS,
             TAPE,
             TIMEFRAMES,
             VERSION,
@@ -94,6 +94,26 @@ def load_sheet(url: str) -> pd.DataFrame:
     if df is None:
         raise ValueError(error)
     return df
+
+
+def source_problem(error: object, uploaded: bool = False) -> str:
+    """Why the data could not be read, for the page. The error's own words are in the log."""
+    if isinstance(error, InputError):
+        return str(error)
+    if uploaded:
+        return "The file could not be read as a table. It has to be a CSV or an Excel file with column names in its first row."
+    text = str(error)
+    for ours in (part for part in text.split(" | ") if part.startswith(("This is not a link", "Google answered with a web"))):
+        return ours
+    if re.search(r"HTTP Error 40[13]", text):
+        return "Google did not let the app read the sheet. Share it with anyone who has the link."
+    if re.search(r"HTTP Error 4(04|10)", text):
+        return "Google has no sheet at this link. Copy it again from the address bar."
+    if re.search(r"urlopen|timed out|HTTP Error [45]|onnection|offline", text):
+        return "Google Sheets could not be reached. Try again in a minute."
+    if "empty response" in text or "No columns" in text:
+        return "The sheet has no rows. Check that the link opens the right tab."
+    return "The sheet could not be read as a table. Its first row has to hold the column names."
 
 
 def read_upload(file) -> pd.DataFrame:
@@ -224,19 +244,21 @@ def tape_frame(df: pd.DataFrame, config: Config) -> pd.DataFrame:
     return pd.DataFrame({name: values for name, values in last_two.items() if len(values) == 2})
 
 
-def notices_for(a: Analysis, today: dt.date) -> list[dict]:
-    """The caveats on this run. Bodies are HTML, so names from the sheet are escaped."""
+def notices_for(a: Analysis, closed: dt.date) -> list[dict]:
+    """The caveats on this run; ``closed`` is the last day whose session is over. Bodies are HTML, so names from the
+    sheet are escaped."""
     p, out = a.prepared, []
     target = html.escape(friendly(a.config.target))
     if a.dated:
-        age = (pd.Timestamp(today) - a.asof.normalize()).days
-        if age > STALE_DATA_DAYS and sessions_between(a.asof, today - dt.timedelta(days=1)) > 1:
+        behind = sessions_between(a.asof, closed)
+        if behind > fmt.STALE_AFTER:                          # the badge's own count: the two once disagreed
             out.append({"kind": "warning", "title": "Older data",
-                        "body": f"The sheet's last row is {fmt.when(a.asof)}, {age} days ago. Every reading describes "
-                                f"that session."})
+                        "body": f"The sheet's last row is {fmt.when(a.asof)}, and {behind} sessions have closed since. Every "
+                                f"reading describes that date."})
     if not a.config.benchmark:
         out.append({"kind": "warning", "title": "No benchmark",
-                    "body": f"The record measures moves in {target}, not returns. Pick a benchmark in the rail."})
+                    "body": f"The record measures moves in {target}, not returns: a PE falls when earnings rise, even if the price "
+                            f"stands still. Pick a benchmark in the rail."})
     typos = {c: [i for i in rows if i + 1 in rows] for c, rows in p.breaks.items()}
     typos = {c: rows for c, rows in typos.items() if rows}
     breaks = {c: [i for i in rows if i not in typos.get(c, []) and i - 1 not in typos.get(c, [])] for c, rows in p.breaks.items()}
@@ -408,16 +430,21 @@ def _rail_cold(slot) -> str | None:
     st.markdown('<div class="sidebar-title">Source</div>', unsafe_allow_html=True)
     configured = configured_sheet_url()
     options = ([CONFIGURED] if configured else []) + [SHEET_LINK, UPLOAD]
-    source = st.selectbox("Data source", options, key="data_source")
+    source = st.selectbox(
+        "Data source", options, key="data_source",
+        help="Where the daily series come from: a Google Sheet, or a file from this device. Nothing is read until Run analysis.")
     url, upload = "", None
     if source == CONFIGURED:
         url = configured
         render_control_hint("This app's own Google Sheet")
     elif source == SHEET_LINK:
-        url = st.text_input("Sheet link", placeholder="Paste a Google Sheets link", key="sheet_link").strip()
+        url = st.text_input("Sheet link", placeholder="Paste a Google Sheets link", key="sheet_link",
+                            help="The address of the sheet, opened on the tab that holds the data. It needs column names in the "
+                                 "first row and one row for each session.").strip()
         render_control_hint("Anyone with the link must be able to view it")
     else:
-        upload = st.file_uploader("Data file", type=["csv", "xlsx"], key="data_file")
+        upload = st.file_uploader("Data file", type=["csv", "xlsx"], key="data_file",
+                                  help="Column names in the first row, one row for each session, and at least two columns of numbers.")
         render_control_hint("CSV or Excel · one row per session")
 
     st.markdown('<div class="sidebar-title">Session</div>', unsafe_allow_html=True)
@@ -436,7 +463,7 @@ def _rail_cold(slot) -> str | None:
     except Exception as exc:                                  # noqa: BLE001 — any malformed source ends up here
         slot.empty()
         usage.event("source", "failed", "uploaded file" if upload else "sheet", since=since, why=str(exc))
-        return str(exc)
+        return source_problem(exc, uploaded=bool(upload))
     usage.event("source", "ok", "uploaded file" if upload else "sheet", since=since, rows=len(df))
     _store(df, label, url)
     st.session_state["run_params"] = config
@@ -449,7 +476,8 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
     none = "None"
 
     st.markdown('<div class="sidebar-title">Model</div>', unsafe_allow_html=True)
-    target = st.selectbox("Target", numeric, index=numeric.index(active.target), format_func=friendly)
+    target = st.selectbox("Target", numeric, index=numeric.index(active.target), format_func=friendly,
+                          help="The series whose fair value is estimated, such as a PE or a PB.")
     prices = [none] + [c for c in numeric if c != target]
     benchmark = st.selectbox(
         "Benchmark", prices, index=prices.index(active.benchmark) if active.benchmark in prices else 0,
@@ -457,11 +485,14 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
         help="The price that signals are scored against. Without one the record can only measure moves in the "
              "target, which are not returns.")
     dates = [none] + list(df.columns)
-    date = st.selectbox("Date column", dates, index=dates.index(active.date) if active.date in dates else 0)
+    date = st.selectbox("Date column", dates, index=dates.index(active.date) if active.date in dates else 0,
+                        help="The column that dates each row. With None the rows are read in the sheet's order.")
     available = [c for c in numeric if c not in (target, benchmark)]
     # A zero-width space after a slash lets "Advance/decline" wrap there in a narrow chip, not mid-word.
     features = st.multiselect("Predictors", available, default=[c for c in active.features if c in available],
-                              format_func=lambda c: friendly(c).replace("/", "/\u200b"))
+                              format_func=lambda c: friendly(c).replace("/", "/\u200b"),
+                              help="The series fair value is worked out from, on the same day. A column that only restates the "
+                                   "target stops the run.")
     wanted = Config(target=target, benchmark=None if benchmark == none else benchmark,
                     date=None if date == none else date, features=tuple(features))
     changed = [n for n in ("target", "benchmark", "date") if getattr(wanted, n) != getattr(active, n)]
@@ -471,7 +502,7 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
         wanted = Config(wanted.target, wanted.date, wanted.benchmark, active.features)      # the order is not a change
     render_control_hint("Select at least one predictor" if not features
                         else f"Not applied yet: {', '.join(changed)}" if changed
-                        else f"{len(features)} predictors · {st.session_state['data_label']}")
+                        else f"{len(features)} predictor{'s' * (len(features) != 1)} · {st.session_state['data_label']}")
 
     st.markdown('<div class="sidebar-title">Session</div>', unsafe_allow_html=True)
     if st.button(f"Run → {friendly(target)}" if changed else "Re-run analysis", type="primary", width="stretch",
@@ -479,7 +510,7 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
         st.session_state["run_params"] = wanted
         st.rerun()
     url = st.session_state.get("data_url")
-    if url and st.button("Refresh data", width="stretch", help="Fetch the sheet again now, bypassing the hourly cache."):
+    if url and st.button("Refresh data", width="stretch", help="Fetch the sheet again now. Otherwise a copy up to an hour old is used."):
         load_sheet.clear()
         since = time.perf_counter()
         try:
@@ -490,7 +521,7 @@ def _rail_loaded(df: pd.DataFrame, active: Config, slot) -> None:
             usage.event("source", "failed", "sheet", since=since, why=str(exc), instead="the sheet already here")
             st.session_state["pending_notice"] = {
                 "kind": "warning", "title": "Refresh failed",
-                "body": f"The sheet could not be fetched ({html.escape(str(exc)[:200])}). Showing the last good data."}
+                "body": f"{html.escape(source_problem(exc))} The pages show the data fetched before."}
         st.rerun()
     st.button("Start over", width="stretch", on_click=_start_over, help="Clear this session's data and results.")
 
@@ -551,7 +582,7 @@ def main() -> None:
         return
     except Exception as exc:                                  # noqa: BLE001 — a boundary, not a crash
         progress_slot.empty()
-        reason = str(exc)
+        reason = "The model stopped on an error, which is in the app's log."
         usage.event("run", "failed", target=friendly(params.target), why=f"{type(exc).__name__}: {exc}")
         _hidden_pages(lambda: render_empty_state(
             "The analysis could not run", reason, eyebrow="Run failed",
@@ -564,9 +595,8 @@ def main() -> None:
         st.session_state["tf_selected"] = DEFAULT_TIMEFRAME
     tf = st.session_state["tf_selected"]
     view = window_view(a, tf)
-    today = datetime.now(IST).date()
     pending = st.session_state.pop("pending_notice", None)
-    notices = ([pending] if pending else []) + notices_for(a, today)
+    notices = ([pending] if pending else []) + notices_for(a, last_closed_day())
     tape = tape_frame(df, params)
 
     last_two = a.ts["Actual"].tail(2).to_numpy()
@@ -595,7 +625,7 @@ def main() -> None:
             fn()
         except Exception as exc:                              # noqa: BLE001 — one page, not the app
             usage.broken(title, exc)
-            render_empty_state(f"{title} could not be drawn", str(exc), eyebrow="Page error",
+            render_empty_state(f"{title} could not be drawn", "An error stopped this page. It is in the app's log.", eyebrow="Page error",
                                action_label="Try Refresh data, or another target")
 
     def _page(title: str, render, windowed: bool = False):

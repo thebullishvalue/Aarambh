@@ -25,14 +25,16 @@ from ui import charts
 from ui import format as fmt
 from ui.components import (
     render_chart_panel,
+    render_empty_state,
     render_hero_card,
     render_interpretation_card,
-    render_note,
     render_section_header,
     render_table_panel,
 )
-from ui.verdict import build_read, closing_time, gap_phrase, record_sentence
+from ui.verdict import LINES, build_read, closing_time, gap_phrase, record_sentence
 
+#: Under both lists of signals.
+LOG_FOOT = (f"What followed is measured from the close after the signal began. A dash: those {HEADLINE_HORIZON} sessions are not over.")
 SIGNAL_TONE = {"BUY": "success", "HOLD": "neutral", "SELL": "danger"}
 
 
@@ -57,7 +59,7 @@ def window_stats(view: pd.DataFrame, name: str) -> pd.DataFrame:
         if s.notna().sum() == 0:
             continue
         rows.append({"Series": label, "Last": s.iloc[-1], "High": s.max(), "High on": cell_date(s.idxmax()),
-                     "Low": s.min(), "Low on": cell_date(s.idxmin()), "Mean": s.mean(), "Sigma": s.std()})
+                     "Low": s.min(), "Low on": cell_date(s.idxmin()), "Average": s.mean(), "Standard deviation": s.std()})
     return pd.DataFrame(rows)
 
 
@@ -83,19 +85,20 @@ def reading(a) -> list[str]:
     """The read in words."""
     s, name, n = a.signal, friendly(a.config.target), len(lookbacks(a.ts))
     cheap, dear = (round(s[k] / 100 * n) for k in ("oversold_breadth", "overbought_breadth"))
-    found = (f"**{cheap} of {n}** lookbacks find the gap unusually cheap and **{dear} of {n}** unusually expensive"
-             if cheap or dear else f"**none of the {n}** lookbacks finds the gap unusual")
+    looks = lookbacks(a.ts)
+    found = (f"the gap is unusually cheap on **{cheap} of {n}** lookbacks and unusually expensive on **{dear} of {n}**"
+             if cheap or dear else f"the gap is unusual on **none of the {n}** lookbacks")
     past = a.ts["ConvictionBounded"].iloc[-11] if len(a.ts) > 10 else np.nan
-    moved = "" if not np.isfinite(past) else f" Two weeks ago it was {fmt.signed(past, 0)}."
-    how = {"fair": f"In every part of the history it was mostly fair value that moved to meet {name}. ",
-           "target": f"In every part of the history it was mostly {name} that moved back. ",
-           "varies": f"That can be {name} moving back or fair value coming to meet it: the history has both. ",
+    moved = "" if not np.isfinite(past) else f" Ten sessions ago it was {fmt.near(past, LINES, 0)}."
+    how = {"fair": f"Mostly it is fair value that moves to meet {name}. ",
+           "target": f"Mostly it is {name} that moves back. ",
+           "varies": f"That can be {name} moving back or fair value coming to meet it: neither has done most of it throughout. ",
            }.get(who_closes(s), "")
     return [
         f"{name} is **{s['actual']:,.2f}**, {gap_phrase(a)} the **{s['fair_value']:,.2f}** its "
-        f"{len(a.config.features)} predictors imply today.",
-        f"Against its own last 5 to 100 sessions, {found}. Smoothed over about two weeks, that gives a conviction of "
-        f"**{fmt.signed(s['conviction_score'], 0)}** on a scale from −100 (cheap) to +100 (expensive).{moved}",
+        f"{len(a.impacts) or len(a.config.features)} predictors imply on the latest session.",
+        f"Against its own last {looks[0]} to {looks[-1]} sessions, {found}. Smoothed over the past few weeks, that gives a "
+        f"conviction of **{fmt.near(s['conviction_score'], LINES, 0)}** on a scale from −100 (cheap) to +100 (expensive).{moved}",
         (f"Over the past year a gap has taken about **{closing_time(s['ou_half_life'])} sessions** to close by half. {how}"
          if s["ou_half_life"] <= OU_WINDOW else "Over the past year gaps have shown no measurable tendency to close. ")
         + record_sentence(a),
@@ -113,15 +116,15 @@ def watch(a) -> list[str]:
         r = row[side]
         if not r["count"]:
             return f"There has been no {side.upper()} signal in this history."
-        return (f"In the {HEADLINE_HORIZON} sessions after a {side.upper()} day ({r['episodes']} past episodes), {measured} "
+        return (f"In the {HEADLINE_HORIZON} sessions after a {side.upper()} day ({r['episodes']} past episode{'s' * (r['episodes'] != 1)}), {measured} "
                 f"averaged {fmt.signed(r['avg'])}%, against {fmt.signed(row['bench_avg'])}% for any session.")
 
     if call == "HOLD":
-        return [f"**BUY:** conviction would have to fall {to_buy:.0f} points, past −{CONVICTION_WEAK}. {followed('buy')}",
-                f"**SELL:** conviction would have to rise {to_sell:.0f} points, past +{CONVICTION_WEAK}. {followed('sell')}"]
+        return [f"**BUY:** conviction would have to fall {fmt.points(to_buy)} points, past −{CONVICTION_WEAK}. {followed('buy')}",
+                f"**SELL:** conviction would have to rise {fmt.points(to_sell)} points, past +{CONVICTION_WEAK}. {followed('sell')}"]
     back = abs(score) - CONVICTION_WEAK
     move = "rise" if call == "BUY" else "fall"
-    return [f"**Back to HOLD:** conviction would have to {move} {back:.0f} points, inside ±{CONVICTION_WEAK}.",
+    return [f"**Back to HOLD:** conviction would have to {move} {fmt.points(back)} points, inside ±{CONVICTION_WEAK}.",
             f"**This signal:** {followed(call.lower())}"]
 
 
@@ -141,14 +144,15 @@ def render(a, view: pd.DataFrame, tf: str) -> None:
     render_section_header(
         "Fair Value & The Gap",
         f"{name} against the value its predictors imply; below them the gap between the two, and the conviction "
-        f"built from it. Green is cheap, the BUY side; red is expensive, the SELL side.",
+        f"built from it. Green is below fair value in the gap and the BUY side in conviction; red is above it, and SELL. The two "
+        f"can differ: conviction judges the gap beside its own recent past.",
         icon="activity",
     )
     starts = {side: a.ts.index[[e["start"] for e in a.episodes if e["signal"] == side]] for side in ("BUY", "SELL")}
     render_chart_panel(
         charts.fair_value_stack(view, name, starts), key="engine-stack", chip=(call, SIGNAL_TONE[call]), window=True,
-        footer=f"{fmt.when(view.index[0])} — {fmt.when(view.index[-1])} · {len(view):,} sessions · "
-               f"signal lines fixed at ±{CONVICTION_WEAK}.",
+        footer=f"{fmt.when(view.index[0])} to {fmt.when(view.index[-1])} · {len(view):,} sessions · BUY and SELL lines at "
+               f"±{CONVICTION_WEAK}.",
     )
 
     # ── 3 · STATE ─────────────────────────────────────────────────────────
@@ -162,14 +166,14 @@ def render(a, view: pd.DataFrame, tf: str) -> None:
     # ── 4 · DETAIL ────────────────────────────────────────────────────────
     render_section_header(
         "The Reading",
-        "The read in words: where the ratio is against fair value, how unusual that is, and how long gaps last — "
-        "then what would change it, and what followed the last times that happened.",
+        "The read in words: where the ratio is against fair value, how unusual that is, and how long gaps last; "
+        "then what would change it, and what followed past signals.",
         icon="layers", accent="violet",
     )
     c1, c2 = st.columns(2, gap="small")
     with c1:
         render_interpretation_card(
-            f"{call} · CONVICTION {fmt.signed(a.signal['conviction_score'], 0)}",
+            f"{call} · CONVICTION {fmt.near(a.signal['conviction_score'], LINES, 0)}",
             "".join(f"<p>{_html(p)}</p>" for p in reading(a)), SIGNAL_TONE[call],
         )
     with c2:
@@ -186,7 +190,8 @@ def render(a, view: pd.DataFrame, tf: str) -> None:
     )
     log = signal_log(a, view.index[0])
     if log.empty:
-        render_note(f"No signals in this {tf} window. Widen the window on the panel above to look further back.")
+        render_empty_state(f"No signals in this {tf} window", "Widen the window on the chart above to look further back.",
+                           eyebrow="Signal log")
     else:
-        render_table_panel(log, key="engine-signals", context=f"{tf} window · {len(log)} episodes", label_col="Began",
-                           sign_color_cols={log.columns[-1]}, max_height=340)
+        render_table_panel(log, key="engine-signals", context=f"{tf} window · {len(log)} episode{'s' * (len(log) != 1)}", label_col="Began",
+                           sign_color_cols={log.columns[-1]}, max_height=340, footer=LOG_FOOT)

@@ -16,8 +16,8 @@ from ui import charts
 from ui import format as fmt
 from ui.components import (
     render_chart_panel,
+    render_empty_state,
     render_kpi_strip,
-    render_note,
     render_section_header,
     render_table_panel,
 )
@@ -37,8 +37,8 @@ def lookback_cards(a, table: pd.DataFrame) -> list[dict]:
     z = float(a.signal["avg_z"])
     return [
         card("Cheap", "CHEAP", "success"), card("Normal", "NORMAL", "neutral"), card("Expensive", "EXPENSIVE", "danger"),
-        {"label": "Average Z", "value": f"{fmt.signed(z)}σ",
-         "subtext": "the gap's distance from its recent typical level",
+        {"label": "Average Distance", "value": f"{fmt.near(z, (Z_THRESHOLD,))}σ",
+         "subtext": "from the gap's recent typical level",
          "color_class": "success" if z <= -Z_THRESHOLD else "danger" if z > Z_THRESHOLD else "neutral"},
     ]
 
@@ -56,7 +56,7 @@ def render(a, view: pd.DataFrame, tf: str) -> None:
     # ── 1 · TRUST ─────────────────────────────────────────────────────────
     render_section_header(
         "Lookback Agreement",
-        "Each lookback compares today's gap with its own recent past. They share data, so all of them agreeing is "
+        "Each lookback compares the latest gap with its own recent past. They share data, so all of them agreeing is "
         "much weaker than separate confirmations.",
         icon="grid", accent="accent",
     )
@@ -66,26 +66,29 @@ def render(a, view: pd.DataFrame, tf: str) -> None:
     render_section_header(
         "Lookbacks, Week by Week" if a.dated else "Lookbacks Over Time",
         f"Each lookback's reading{' at the end of every week' if a.dated else ''}. Green where it found the gap "
-        f"unusually cheap, red where unusually expensive; slate within ±{Z_THRESHOLD:g}σ. Shortest at the top.",
+        f"unusually cheap, red where unusually expensive; slate within ±{Z_THRESHOLD:g}σ, σ being the gap's "
+        f"usual spread. Shortest at the top.",
         icon="activity",
     )
     frame = heatmap_frame(a, view)
     if frame.empty:
-        render_note("No lookback has enough history in this window.")
+        render_empty_state("No readings in this window", "No lookback has enough history yet. Widen the window on the Fair Value page.",
+                           eyebrow="Lookbacks")
     else:
-        render_chart_panel(charts.lookback_heatmap(frame, a.dated), key="lookback-heatmap", window=True,
-                           footer=f"{len(frame.columns)} lookbacks · {len(frame)} {'weeks' if a.dated else 'rows'}.")
+        render_chart_panel(charts.lookback_heatmap(frame, a.dated, a.asof if a.dated else None), key="lookback-heatmap", window=True,
+                           footer=f"{len(frame.columns)} lookbacks · {len(frame)} {'week' if a.dated else 'row'}{'s' * (len(frame) != 1)}")
 
     # ── 3 · STATE ─────────────────────────────────────────────────────────
     render_section_header(
         "Lookback Readings",
-        "Every lookback on the latest session and a week before, and the share of its whole history it has spent "
+        "Every lookback on the latest session and five sessions before, and the share of its whole history it has spent "
         "at each extreme.",
         icon="bar-chart", accent="cyan",
     )
-    shown = table.assign(State=table["State"].str.title(), Z=[fmt.signed(v) for v in table["Z"]],
-                         Z_Week_Ago=[fmt.signed(v) for v in table["Z_Week_Ago"]]).rename(
-        columns={"Z_Week_Ago": "Z a week ago", "Cheap_%": "Cheap %", "Expensive_%": "Expensive %"})
+    shown = table.assign(State=table["State"].str.capitalize(), Z=[fmt.near(v, (Z_THRESHOLD,)) for v in table["Z"]],
+                         Z_Week_Ago=[fmt.near(v, (Z_THRESHOLD,)) for v in table["Z_Week_Ago"]]).rename(
+        columns={"Z": "Distance σ", "Z_Week_Ago": "5 sessions before σ", "Cheap_%": "Cheap, % of history",
+                 "Expensive_%": "Expensive, % of history"})
     render_table_panel(shown, key="lookback-table", label_col="Lookback",
-                       context=f"{len(shown)} lookbacks · z-scores of the gap",
-                       col_precision={"Cheap %": 0, "Expensive %": 0}, max_height=240)
+                       context=f"{len(shown)} lookbacks · distance from the gap's recent typical level",
+                       col_precision={"Cheap, % of history": 0, "Expensive, % of history": 0}, max_height=240)
