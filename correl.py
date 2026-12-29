@@ -616,7 +616,7 @@ def main() -> None:
             target=f"{name} · {a.signal['signal'].title()}", price=float(last_two[-1]), change_pct=change,
             status_label=status_label,
             status_tone={"pos": "success", "warn": "warning", "neg": "danger"}.get(status_tone, status_tone),
-            meta_items=meta,
+            meta_items=meta, band={"Fair value": ""},
         )
         render_notice_rail(notices)
 
