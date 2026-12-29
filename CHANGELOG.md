@@ -13,6 +13,12 @@ _Nothing yet._
 
 ---
 
+## [4.8.0] - 2026-12-29
+### Added
+- **The band at the top says where you are.** With the sidebar folded it was empty. It gives the page's name, and once the
+  summary bar has scrolled away it shows the series, its value and move, and the state of the data,
+  with a button back to the top. On a phone it keeps to what fits; a warning goes first.
+
 ## [4.7.1] - 2026-12-29
 ### Fixed
 - **The name at the top of the sidebar has one shape in every app of the family:** the name, then one line under it. That
