@@ -662,11 +662,12 @@ def render_nav_brand(title: str = "", tagline: str = "") -> None:
     """
     head, tail = _split_mark(title)
     tagline = tagline or _cfg().TAGLINE
+    own, _, what = tagline.partition(" · ")
     st.markdown(
         f'<div class="nav-brand">'
         f'<div class="mark">{html_mod.escape(head)}'
         f'<span class="accent-ink">{html_mod.escape(tail)}</span></div>'
-        f'<div class="tagline">{" ".join(f"<span>{html_mod.escape(t)}</span>" for t in tagline.replace(" · ", " ·|").split("|"))}</div>'
+        f'<div class="tagline"><span>{html_mod.escape(own)}</span><span class="what"> · {html_mod.escape(what)}</span></div>'
         f'</div>',
         unsafe_allow_html=True,
     )
