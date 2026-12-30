@@ -303,8 +303,8 @@ def notices_for(a: Analysis, closed: dt.date) -> list[dict]:
 # APPEARANCE & FOOTER
 # ══════════════════════════════════════════════════════════════════════════════
 
-#: Paper leads, and the order IS the default (first in the tuple is first run).
-APPEARANCES = ("Paper", "Slate")
+#: Slate leads, and the order IS the default (first in the tuple is first run).
+APPEARANCES = ("Slate", "Paper")
 _THEME_CHOICE = "appearance_choice"
 
 
